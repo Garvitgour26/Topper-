@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#15803d" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Topper" />
+  <title>Topper — My Study. My Rules.</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/png" href="/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+  <link rel="stylesheet" href="/styles/main.css" />
+</head>
+<body>
+  <!-- First-Time Student Auth Gate (Mobile / Gmail Login) -->
+  <div id="auth-gate" class="auth-gate hidden"></div>
+
+  <div id="app" class="app-shell hidden">
+    <!-- Mobile Backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- Sidebar Navigation -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 10v6M2 10l10-5 10 5-10 5z"/>
+              <path d="M6 12v5c3 3 9 3 12 0v-5"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">Topper</span>
+            <span class="brand-sub">My Study. My Rules.</span>
+          </div>
+        </div>
+        <button id="close-sidebar-btn" class="icon-btn mobile-only" aria-label="Close navigation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div id="sidebar-profile-card" class="sidebar-profile"></div>
+
+      <nav id="sidebar-nav" class="sidebar-nav"></nav>
+
+      <div class="sidebar-footer">
+        <div id="sync-status-pill" class="sync-pill">
+          <span class="sync-dot"></span>
+          <span id="sync-status-text">Auto-Sync Active</span>
+        </div>
+        <div class="goal-badge">
+          <span>Target Goal</span>
+          <strong>85%+ Marks</strong>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-wrapper">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="open-sidebar-btn" class="icon-btn mobile-only" aria-label="Open navigation">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
+          </button>
+          <div>
+            <h1 id="page-title" class="page-title">Dashboard</h1>
+            <p id="page-subtitle" class="page-subtitle">Topper · My Study. My Rules.</p>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div id="mini-timer-pill" class="mini-timer-pill hidden" title="Active Study Timer">
+            <span class="pulse-dot"></span>
+            <span id="mini-timer-display">00:00:00</span>
+          </div>
+
+          <button id="theme-toggle-btn" class="icon-btn" title="Toggle Dark / Light Mode" aria-label="Toggle Dark or Light Mode">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+            </svg>
+          </button>
+
+          <button id="pwa-install-btn" class="btn btn-primary btn-sm" title="Install Topper App / APK Guide">
+            Install App
+          </button>
+
+          <div class="notification-wrap">
+            <button id="notif-toggle-btn" class="icon-btn notif-btn" aria-label="Notifications and Reminders">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/>
+                <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
+              </svg>
+              <span id="notif-badge" class="notif-badge hidden">0</span>
+            </button>
+
+            <div id="notif-popover" class="notif-popover hidden" role="dialog" aria-label="Reminders">
+              <div class="notif-popover-header">
+                <h3>Reminders & Alerts</h3>
+                <div class="notif-actions">
+                  <button id="enable-browser-notif-btn" class="btn-link">Desktop Alerts</button>
+                  <button id="mark-notifs-read-btn" class="btn-link">Dismiss read</button>
+                </div>
+              </div>
+              <div id="notif-list" class="notif-list"></div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main id="main-content" class="main-content"></main>
+    </div>
+  </div>
+
+  <!-- Modal Container -->
+  <div id="modal-root" class="modal-root hidden" role="dialog" aria-modal="true"></div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/src/app.js"></script>
+</body>
+</html>
