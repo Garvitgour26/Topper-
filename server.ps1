@@ -35,13 +35,19 @@ $MimeTypes = @{
     ".ico"  = "image/x-icon"
 }
 
+function Add-SecurityHeaders($Response) {
+    $Response.AddHeader("X-Content-Type-Options", "nosniff")
+    $Response.AddHeader("X-Frame-Options", "DENY")
+    $Response.AddHeader("Referrer-Policy", "strict-origin-when-cross-origin")
+}
+
 function Send-Json($Response, $Data, [int]$StatusCode = 200) {
     $Json = $Data | ConvertTo-Json -Depth 10 -Compress
     $Bytes = [System.Text.Encoding]::UTF8.GetBytes($Json)
     $Response.StatusCode = $StatusCode
     $Response.KeepAlive = $false
     $Response.ContentType = "application/json; charset=utf-8"
-    $Response.AddHeader("Access-Control-Allow-Origin", "*")
+    Add-SecurityHeaders $Response
     $Response.ContentLength64 = $Bytes.Length
     $Response.OutputStream.Write($Bytes, 0, $Bytes.Length)
     $Response.Close()
@@ -242,6 +248,7 @@ while ($Listener.IsListening) {
         $Response.StatusCode = 200
         $Response.KeepAlive = $false
         $Response.ContentType = $ContentType
+        Add-SecurityHeaders $Response
         $Response.AddHeader("Cache-Control", "no-cache")
         $Response.ContentLength64 = $Bytes.Length
         $Response.OutputStream.Write($Bytes, 0, $Bytes.Length)
