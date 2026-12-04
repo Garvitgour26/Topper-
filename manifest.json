@@ -2,9 +2,14 @@
   "id": "/",
   "name": "Topper — My Study. My Rules.",
   "short_name": "Topper",
-  "start_url": "/",
+  "start_url": "/#dashboard",
   "scope": "/",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "launch_handler": {
+    "client_mode": "focus-existing"
+  },
+  "handle_links": "preferred",
   "orientation": "any",
   "background_color": "#f8fafc",
   "theme_color": "#15803d",

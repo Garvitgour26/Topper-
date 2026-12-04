@@ -62,14 +62,32 @@ export function statusBadgeClass(status) {
 export function renderMarkdownLite(text) {
   const safe = esc(text || '');
   return safe
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/\*(.+?)\*/g, '<em>$1</em>')
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/^###\s+(.+)$/gm, '<h4>$1</h4>')
     .replace(/^##\s+(.+)$/gm, '<h3>$1</h3>')
-    .replace(/^\-\s+(.+)$/gm, '<li>$1</li>')
-    .replace(/(<li>.*<\/li>)/gs, '<ul>$1</ul>')
+    .replace(/^#\s+(.+)$/gm, '<h3>$1</h3>')
+    .replace(/^---$/gm, '<hr/>')
+    .replace(/^\s*(?:\-|\*)\s+(.+)$/gm, '<li>$1</li>')
+    .replace(/^\s*\d+\.\s+(.+)$/gm, '<li>$1</li>')
+    .replace(/(?:<li>.*<\/li>\n?)+/g, (m) => `<ul>${m.replace(/\n/g, '')}</ul>`)
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*\n]+?)\*/g, '<em>$1</em>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\n/g, '<br/>');
+}
+
+export function isMobileDevice() {
+  const ua = navigator.userAgent || '';
+  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua)
+    || (typeof window !== 'undefined' && window.innerWidth <= 820 && window.matchMedia?.('(pointer: coarse)')?.matches);
+}
+
+export function isStandaloneApp() {
+  if (typeof window === 'undefined') return false;
+  return Boolean(
+    window.matchMedia?.('(display-mode: standalone)')?.matches
+    || window.navigator.standalone === true
+    || (document.referrer || '').startsWith('android-app://')
+  );
 }
 
 export function showToast(message, type = 'success') {

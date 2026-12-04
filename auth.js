@@ -2,6 +2,7 @@ import { store } from '../store.js';
 import { firebaseSync } from '../firebase.js';
 import { toggleTheme } from '../app.js';
 import { triggerInstallOrGuide } from '../components/install.js';
+import { handleLoginNotificationFlow } from '../notifications.js';
 import { esc, showToast } from '../utils.js';
 
 let authTab = 'signup'; // 'signup' | 'login'
@@ -112,6 +113,14 @@ export function renderAuthGate(container, { onAuthenticated }) {
   container.querySelector('#auth-google-btn')?.addEventListener('click', async () => {
     try {
       const user = await firebaseSync.signInWithGoogle();
+      if (!store.getState() || store.getState()?.auth?.uid !== user.uid) {
+        store.hydrateCloudStudent(user.uid, user.email || user.phoneNumber || 'Google User', 'google', null, user.displayName || '');
+      }
+      try {
+        await handleLoginNotificationFlow(store.getState(), { isNewSignup: false });
+      } catch {
+        // Notification errors must never block login
+      }
       onAuthenticated(user);
     } catch (err) {
       showToast(err.message, 'error');
@@ -143,7 +152,12 @@ export function renderAuthGate(container, { onAuthenticated }) {
         const user = authTab === 'signup'
           ? await firebaseSync.signUpWithEmail(emailForAuth, password)
           : await firebaseSync.signInWithEmail(emailForAuth, password);
-        store.hydrateCloudStudent(user.uid, identifier, authMethod, null, fullName);
+        const stu = store.hydrateCloudStudent(user.uid, identifier, authMethod, null, fullName);
+        try {
+          await handleLoginNotificationFlow(stu || store.getState(), { isNewSignup: authTab === 'signup' });
+        } catch {
+          // Notification errors must never block login
+        }
         onAuthenticated(user);
         return;
       }
@@ -155,6 +169,11 @@ export function renderAuthGate(container, { onAuthenticated }) {
         mode: authTab,
         displayName: fullName,
       });
+      try {
+        await handleLoginNotificationFlow(stu, { isNewSignup: authTab === 'signup' });
+      } catch {
+        // Notification errors must never block login
+      }
       showToast(authTab === 'signup' ? 'Welcome to Topper!' : 'Welcome back!');
       onAuthenticated(stu);
     } catch (err) {

@@ -275,7 +275,7 @@ export function localMasterLesson(state, { subjectName, chapter, topicPrompt, an
 
 export function localStudyAssistantReply(state, { userMessage, mode, subjectName, chapter, contextSummary }) {
   const lines = [
-    `Here is your **${subjectName || 'RBSE'}** study helper (${mode} mode) based on your actual syllabus & progress:`,
+    `Here is your **${subjectName || 'Study'}** helper (${mode} mode) based on your actual syllabus & progress:`,
     '',
   ];
   if (chapter) {
@@ -287,5 +287,76 @@ export function localStudyAssistantReply(state, { userMessage, mode, subjectName
   }
   lines.push(`**Your Current Progress Snapshot**:\n${contextSummary}`);
   lines.push(`\n**Action Tip for "${userMessage.slice(0, 80)}"**:\n- Break the topic into 3–4 NCERT headings.\n- Use **NotebookLM Studio** if you have PDFs/notes to generate flashcards & Audio Overview.\n- Track completion in **Syllabus Manager** and schedule R1–R4 in **Revisions & Tests**.`);
+  return lines.join('\n');
+}
+
+export function localSmartStudyReply(state, { userMessage, mode = 'smart_search', subjectId = '', chapterId = '' }) {
+  const p = state.profile || {};
+  const registered = state.subjects || [];
+  const lowerQ = String(userMessage || '').toLowerCase();
+
+  // Strictly match against registered subjects only
+  const explicitSubj = registered.find((s) => s.id === subjectId)
+    || registered.find((s) => lowerQ.includes(s.name.toLowerCase()))
+    || null;
+
+  const targetChapters = (state.chapters || []).filter((c) => {
+    if (chapterId) return c.id === chapterId;
+    if (explicitSubj) return c.subjectId === explicitSubj.id;
+    return true;
+  });
+
+  const targetChObj = chapterId ? (state.chapters || []).find((c) => c.id === chapterId) : null;
+  const savedQuestions = targetChapters
+    .filter((c) => (c.importantQuestions || '').trim())
+    .slice(0, 6)
+    .map((c) => `- **Ch ${c.chapterNumber} (${c.chapterName})**: ${c.importantQuestions.trim()}`);
+
+  const relatedSources = (state.notebooks?.sources || [])
+    .filter((s) => (!explicitSubj || s.subjectId === explicitSubj.id) && (s.content || '').trim())
+    .slice(0, 4);
+
+  const chapterListText = targetChapters
+    .slice(0, 12)
+    .map((c) => {
+      const sn = registered.find((s) => s.id === c.subjectId)?.name || '';
+      return `- **${sn} · Ch ${c.chapterNumber}: ${c.chapterName}** [${c.status}]`;
+    })
+    .join('\n');
+
+  const lines = [
+    `### Offline Syllabus Assistant (${explicitSubj ? explicitSubj.name : 'All Registered Subjects'})`,
+    `**Profile Context:** Class ${p.className || '12th'} · ${p.board || 'RBSE'} · ${p.stream || 'Arts'} · ${p.medium || 'English'} Medium (${p.session || '2026–2027'})`,
+    `**Registered Subjects Only:** ${registered.map((s) => `**${s.name}**`).join(', ') || 'None added yet'}`,
+    '',
+  ];
+
+  if (mode === 'exam_prep') {
+    lines.push(`### Exam Preparation Structure for Your Syllabus`);
+    lines.push(chapterListText || '- No chapters saved in Syllabus Manager yet. Use **Syllabus Manager** or **Onboarding** to load your chapters.');
+    if (savedQuestions.length) {
+      lines.push(`\n### Saved Important Questions from Your Syllabus\n${savedQuestions.join('\n')}`);
+    }
+    lines.push(`\n### Last-Minute Board Exam Checklist (${p.medium || 'English'} Medium)`);
+    lines.push(`- Prioritize chapters marked **Difficult Chapter** or **Needs Revision** first.`);
+    lines.push(`- Underline key **NCERT / Textbook Keywords** in 2, 3, 4, and 6-mark answers.`);
+    lines.push(`- Practice timed revision: 15 min **Keywords & Definitions**, 25 min **Long Answer Headings**, 15 min **MCQ & PYQ Review**.`);
+  } else {
+    if (targetChObj) {
+      lines.push(`**Selected Chapter:** ${targetChObj.bookName || 'Textbook'} — Ch ${targetChObj.chapterNumber}: **${targetChObj.chapterName}** (*${targetChObj.status}*)`);
+    }
+    if (chapterListText) {
+      lines.push(`### Relevant Chapters in Your Registered Syllabus\n${chapterListText}`);
+    }
+    if (savedQuestions.length) {
+      lines.push(`\n### Saved Syllabus Notes / Questions\n${savedQuestions.join('\n')}`);
+    }
+    if (relatedSources.length) {
+      const extracts = relatedSources.map((src) => `- **${src.title}**: ${src.content.slice(0, 180).replace(/\s+/g, ' ')}...`);
+      lines.push(`\n### From Your Saved Notebook Sources\n${extracts.join('\n')}`);
+    }
+  }
+
+  lines.push(`\n> **Offline Syllabus Mode:** Live **Gemini Cloud AI** key (` + '`GEMINI_API_KEY`' + `) abhi server par configured nahi hai. Full AI-generated chapter explanations, 2/3/4/6-mark model answers, aur MCQs ke liye Vercel me ` + '`GEMINI_API_KEY`' + ` set karein.`);
   return lines.join('\n');
 }

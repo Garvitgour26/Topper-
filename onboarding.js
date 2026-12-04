@@ -59,27 +59,25 @@ export function renderOnboarding(container, { navigate }) {
             <div class="form-group">
               <label class="form-label">Class</label>
               <select id="ob-class" class="select">
-                <option value="12th" ${draftProfile.className === '12th' ? 'selected' : ''}>12th</option>
-                <option value="11th" ${draftProfile.className === '11th' ? 'selected' : ''}>11th</option>
+                ${['12th', '11th', '10th', '9th', '8th', '7th', '6th', 'Other'].map((c) => `<option value="${c}" ${draftProfile.className === c ? 'selected' : ''}>${c}</option>`).join('')}
               </select>
             </div>
             <div class="form-group">
               <label class="form-label">Board</label>
               <select id="ob-board" class="select">
-                <option value="RBSE (Rajasthan Board)" selected>RBSE (Rajasthan Board)</option>
+                ${['RBSE (Rajasthan Board)', 'CBSE (NCERT)', 'ICSE / ISC', 'State Board / Other'].map((b) => `<option value="${b}" ${draftProfile.board === b ? 'selected' : ''}>${b}</option>`).join('')}
               </select>
             </div>
             <div class="form-group">
               <label class="form-label">Medium</label>
               <select id="ob-medium" class="select">
-                <option value="English" ${draftProfile.medium === 'English' ? 'selected' : ''}>English</option>
-                <option value="Hindi" ${draftProfile.medium === 'Hindi' ? 'selected' : ''}>Hindi</option>
+                ${['English', 'Hindi', 'Hinglish'].map((m) => `<option value="${m}" ${draftProfile.medium === m ? 'selected' : ''}>${m}</option>`).join('')}
               </select>
             </div>
             <div class="form-group">
               <label class="form-label">Stream</label>
               <select id="ob-stream" class="select">
-                ${['Arts', 'Science', 'Commerce'].map((st) => `<option value="${st}" ${draftProfile.stream === st ? 'selected' : ''}>${st}</option>`).join('')}
+                ${['Arts', 'Science', 'Commerce', 'Foundation (Class 6-10)', 'Other'].map((st) => `<option value="${st}" ${draftProfile.stream === st ? 'selected' : ''}>${st}</option>`).join('')}
               </select>
             </div>
           </div>
@@ -140,6 +138,7 @@ export function renderOnboarding(container, { navigate }) {
     draftProfile.studentName = container.querySelector('#ob-name').value;
     draftProfile.session = container.querySelector('#ob-session').value;
     draftProfile.className = container.querySelector('#ob-class').value;
+    draftProfile.board = container.querySelector('#ob-board').value;
     draftProfile.medium = container.querySelector('#ob-medium').value;
   };
 
@@ -219,6 +218,7 @@ export function renderOnboarding(container, { navigate }) {
         const result = await fetchOfficialSubjectSyllabusAI(activeState, {
           subjectName: subj.name,
           className: draftProfile.className,
+          board: draftProfile.board,
           medium: draftProfile.medium,
           stream: draftProfile.stream,
           session: draftProfile.session,

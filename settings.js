@@ -2,7 +2,138 @@ import { store, uid } from '../store.js';
 import { firebaseSync } from '../firebase.js';
 import { openModal } from '../components/modal.js';
 import { icon } from '../components/icons.js';
+import {
+  getNotificationPermissionState,
+  getOrCreateDeviceInfo,
+  requestDesktopNotifications,
+  showSystemNotification,
+} from '../notifications.js';
 import { esc, showToast } from '../utils.js';
+
+const NOTIF_TOGGLE_ITEMS = [
+  { key: 'enabled', label: 'Enable / Disable Notifications', desc: 'Master switch for all push, desktop, and in-app reminders.' },
+  { key: 'loginAlerts', label: 'Login Alerts', desc: 'Notify on successful sign-in and warn on new mobile/device logins.' },
+  { key: 'studyReminders', label: 'Study Reminders', desc: 'Session timers, scheduled study slots, and overdue topic nudges.' },
+  { key: 'dailyTargets', label: 'Daily Study Targets', desc: 'Progress alerts for your daily hours and chapter goal.' },
+  { key: 'revisionReminders', label: 'Revision Reminders', desc: 'Spaced-repetition & quiz revision alerts.' },
+];
+
+function renderNotificationSettingsCards() {
+  const stu = store.getState() || {};
+  const notifPrefs = stu.settings?.notifications || {};
+  const perm = getNotificationPermissionState();
+  const currentDevice = getOrCreateDeviceInfo();
+  const knownDevices = Array.isArray(stu.knownDevices) ? stu.knownDevices : [];
+  const loginEvents = Array.isArray(stu.loginEvents) ? stu.loginEvents : [];
+
+  const permLabel = perm === 'granted'
+    ? 'Allowed (Active)'
+    : perm === 'denied'
+      ? 'Blocked in Browser'
+      : perm === 'unsupported'
+        ? 'Not Supported on This Browser'
+        : 'Permission Not Requested Yet';
+  const permBadgeClass = perm === 'granted' ? 'badge badge-success' : perm === 'denied' ? 'badge badge-danger' : 'badge';
+
+  const deniedHelpHtml = perm === 'denied' ? `
+    <div id="notif-denied-help" style="margin-top:12px;padding:12px 14px;border-radius:10px;border:1px solid rgba(239,68,68,.35);background:rgba(239,68,68,.08);font-size:13px;line-height:1.5">
+      <strong>Notifications are currently blocked by your browser/device. How to enable:</strong>
+      <ul style="margin:6px 0 0 18px;padding:0">
+        <li><strong>Android Chrome / Installed Topper App:</strong> Tap the lock/tune icon in the address bar (or long-press the Topper app icon -> <em>App info -> Notifications</em>), open <em>Permissions / Site settings -> Notifications</em>, set to <strong>Allow</strong>, then reload.</li>
+        <li><strong>Desktop Chrome / Edge:</strong> Click the padlock/tune icon to the left of the URL -> turn ON <strong>Notifications</strong> -> reload this page.</li>
+      </ul>
+    </div>
+  ` : '';
+
+  const togglesHtml = NOTIF_TOGGLE_ITEMS.map((item) => {
+    const checked = notifPrefs[item.key] !== false;
+    return `
+      <label class="row" style="justify-content:space-between;align-items:center;padding:10px 12px;border:1px solid var(--border);border-radius:10px;cursor:pointer;gap:12px">
+        <div style="min-width:0">
+          <div style="font-weight:600;font-size:14px">${esc(item.label)}</div>
+          <div class="muted" style="font-size:12px">${esc(item.desc)}</div>
+        </div>
+        <input type="checkbox" class="notif-pref-toggle" data-notif-key="${esc(item.key)}" ${checked ? 'checked' : ''} style="width:18px;height:18px;accent-color:var(--primary);flex-shrink:0" />
+      </label>
+    `;
+  }).join('');
+
+  const devicesHtml = knownDevices.length ? knownDevices.map((dev) => {
+    const isCurrent = dev.deviceId === currentDevice.deviceId;
+    const isActive = dev.active !== false;
+    const lastSeen = dev.lastLoginAt ? new Date(dev.lastLoginAt).toLocaleString() : 'Unknown';
+    return `
+      <div class="row" style="justify-content:space-between;align-items:center;padding:10px 12px;border:1px solid var(--border);border-radius:10px;gap:10px;flex-wrap:wrap">
+        <div style="min-width:0">
+          <div class="row" style="gap:6px;align-items:center;flex-wrap:wrap">
+            <strong>${esc(dev.deviceLabel || 'Web Device')}</strong>
+            ${isCurrent ? '<span class="badge">This Device</span>' : ''}
+            <span class="badge ${isActive ? 'badge-success' : ''}">${isActive ? 'Active' : 'Logged Out'}</span>
+          </div>
+          <div class="muted" style="font-size:12px;margin-top:2px">
+            Last Login: ${esc(lastSeen)}${dev.pushEnabled ? ' · Web Push Ready' : ''}${dev.lastLogoutAt && !isActive ? ` · Logged out: ${esc(new Date(dev.lastLogoutAt).toLocaleString())}` : ''}
+          </div>
+        </div>
+        ${!isCurrent ? `<button type="button" class="btn btn-secondary btn-sm remove-device-btn" data-device-id="${esc(dev.deviceId)}">Remove Device</button>` : ''}
+      </div>
+    `;
+  }).join('') : '<p class="muted" style="font-size:13px">No devices recorded yet. Your current device will appear on your next login.</p>';
+
+  const eventsHtml = loginEvents.length ? `
+    <div style="margin-top:14px">
+      <div style="font-weight:600;font-size:13px;margin-bottom:6px">Recent Login & Security Alerts</div>
+      <div class="stack" style="gap:6px">
+        ${loginEvents.slice(0, 5).map((ev) => `
+          <div style="padding:8px 10px;border-radius:8px;border:1px solid var(--border);font-size:12px">
+            <div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <strong>${esc(ev.title || 'Login Successful')}</strong>
+              <span class="muted">${esc(ev.loginTime ? new Date(ev.loginTime).toLocaleString() : '')}</span>
+            </div>
+            <div class="muted" style="margin-top:2px">${esc(ev.body || ev.deviceLabel || '')}</div>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  ` : '';
+
+  return `
+    <div class="card" id="notification-settings-card">
+      <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+        <div>
+          <h3 style="margin:0">${icon('bell', 18)} Notification Settings &amp; Permissions</h3>
+          <div class="muted" style="font-size:13px;margin-top:4px">
+            Browser / Device Permission: <span id="notif-permission-badge" class="${permBadgeClass}">${esc(permLabel)}</span>
+          </div>
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <button type="button" id="settings-request-notif-btn" class="btn btn-primary btn-sm">
+            ${perm === 'granted' ? 'Sync Push Token' : 'Enable Device Notifications'}
+          </button>
+          <button type="button" id="settings-test-notif-btn" class="btn btn-secondary btn-sm">
+            Send Test Notification
+          </button>
+        </div>
+      </div>
+      ${deniedHelpHtml}
+      <div class="stack" style="gap:8px;margin-top:10px">
+        ${togglesHtml}
+      </div>
+    </div>
+
+    <div class="card" id="registered-devices-card">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+        <div>
+          <h3 style="margin:0">${icon('shield', 18)} Registered Devices &amp; Active Sessions</h3>
+          <div class="muted" style="font-size:13px;margin-top:2px">Current device: ${esc(currentDevice.deviceLabel)}</div>
+        </div>
+      </div>
+      <div class="stack" style="gap:8px">
+        ${devicesHtml}
+      </div>
+      ${eventsHtml}
+    </div>
+  `;
+}
 
 export function renderSettings(container, { navigate } = {}) {
   const state = store.getState();
@@ -23,6 +154,7 @@ export function renderSettings(container, { navigate } = {}) {
           </div>
         </div>
       </div>
+      ${renderNotificationSettingsCards()}
 
       <!-- Student Profile -->
       <div class="card">
@@ -40,25 +172,29 @@ export function renderSettings(container, { navigate } = {}) {
           <div class="form-group">
             <label class="form-label">Class</label>
             <select name="className" class="select">
-              <option value="12th" ${state.profile.className === '12th' ? 'selected' : ''}>12th</option>
-              <option value="11th" ${state.profile.className === '11th' ? 'selected' : ''}>11th</option>
+              ${['12th', '11th', '10th', '9th', '8th', '7th', '6th', 'Other'].map((c) => `<option value="${c}" ${state.profile.className === c ? 'selected' : ''}>${c}</option>`).join('')}
             </select>
           </div>
           <div class="form-group">
             <label class="form-label">Board</label>
-            <input name="board" class="input" value="${esc(state.profile.board || 'RBSE (Rajasthan Board)')}" required />
+            <input name="board" list="board-presets" class="input" value="${esc(state.profile.board || 'RBSE (Rajasthan Board)')}" required />
+            <datalist id="board-presets">
+              <option value="RBSE (Rajasthan Board)"></option>
+              <option value="CBSE (NCERT)"></option>
+              <option value="ICSE / ISC"></option>
+              <option value="State Board / Other"></option>
+            </datalist>
           </div>
           <div class="form-group">
             <label class="form-label">Medium</label>
             <select name="medium" class="select">
-              <option value="English" ${state.profile.medium === 'English' ? 'selected' : ''}>English</option>
-              <option value="Hindi" ${state.profile.medium === 'Hindi' ? 'selected' : ''}>Hindi</option>
+              ${['English', 'Hindi', 'Hinglish'].map((m) => `<option value="${m}" ${state.profile.medium === m ? 'selected' : ''}>${m}</option>`).join('')}
             </select>
           </div>
           <div class="form-group">
             <label class="form-label">Stream</label>
             <select name="stream" class="select">
-              ${['Arts', 'Science', 'Commerce'].map((st) => `<option value="${st}" ${(state.profile.stream || 'Arts') === st ? 'selected' : ''}>${st}</option>`).join('')}
+              ${['Arts', 'Science', 'Commerce', 'Foundation (Class 6-10)', 'Other'].map((st) => `<option value="${st}" ${(state.profile.stream || 'Arts') === st ? 'selected' : ''}>${st}</option>`).join('')}
             </select>
           </div>
           <div class="form-group">
@@ -129,9 +265,72 @@ export function renderSettings(container, { navigate } = {}) {
   container.querySelector('#settings-run-wizard-btn')?.addEventListener('click', () => navigate?.('onboarding'));
 
   container.querySelector('#settings-logout-btn').addEventListener('click', async () => {
-    await firebaseSync.signOut();
-    store.logout();
+    const { deviceId } = getOrCreateDeviceInfo();
+    await firebaseSync.signOut(deviceId);
+    store.logout(deviceId);
     showToast('Logged out safely');
+  });
+
+  container.querySelectorAll('.notif-pref-toggle').forEach((input) => {
+    input.addEventListener('change', () => {
+      const key = input.dataset.notifKey;
+      const checked = Boolean(input.checked);
+      store.update((draft) => {
+        if (!draft.settings.notifications) draft.settings.notifications = {};
+        draft.settings.notifications[key] = checked;
+        if (key === 'enabled') draft.settings.browserNotifications = checked;
+      });
+      showToast('Notification preferences updated');
+    });
+  });
+
+  container.querySelector('#settings-request-notif-btn')?.addEventListener('click', async () => {
+    try {
+      const ok = await requestDesktopNotifications();
+      const deviceInfo = getOrCreateDeviceInfo();
+      let tokenSaved = false;
+      if (ok && firebaseSync.isConfigured()) {
+        const res = await firebaseSync.registerDevicePushToken(deviceInfo);
+        tokenSaved = Boolean(res?.ok && res?.token);
+      }
+      store.update((draft) => {
+        draft.settings.browserNotifications = ok;
+        if (!draft.settings.notifications) draft.settings.notifications = {};
+        draft.settings.notifications.enabled = ok;
+        if (tokenSaved && Array.isArray(draft.knownDevices)) {
+          const found = draft.knownDevices.find((d) => d.deviceId === deviceInfo.deviceId);
+          if (found) found.pushEnabled = true;
+        }
+      });
+      if (!ok) {
+        showToast('Notification permission blocked — see instructions in Settings', 'error');
+      } else {
+        showToast(tokenSaved ? 'Device Web Push registered' : 'Browser & device notifications enabled');
+      }
+    } catch (err) {
+      showToast(err.message || 'Could not enable notifications', 'error');
+    }
+  });
+
+  container.querySelector('#settings-test-notif-btn')?.addEventListener('click', async () => {
+    const dev = getOrCreateDeviceInfo();
+    const ok = await showSystemNotification({
+      title: 'Topper Test Notification',
+      body: `Notifications active on ${dev.deviceLabel} (${new Date().toLocaleTimeString()}).`,
+      tag: 'topper-test-notif',
+      link: '/#settings',
+    });
+    showToast(ok ? 'Test notification dispatched to your device' : 'Enable browser notification permission first');
+  });
+
+  container.querySelectorAll('.remove-device-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetId = btn.dataset.deviceId;
+      store.update((draft) => {
+        draft.knownDevices = (draft.knownDevices || []).filter((d) => d.deviceId !== targetId);
+      });
+      showToast('Device removed from your account');
+    });
   });
 
   container.querySelector('#profile-form').addEventListener('submit', (e) => {

@@ -1,10 +1,16 @@
 import { store } from './store.js';
 import { firebaseSync } from './firebase.js';
 import { computeAnalytics } from './analytics.js';
-import { buildNotifications, requestDesktopNotifications } from './notifications.js';
+import {
+  buildNotifications,
+  getOrCreateDeviceInfo,
+  requestDesktopNotifications,
+  showSystemNotification,
+} from './notifications.js';
 import { icon } from './components/icons.js';
 import { initInstallListener, triggerInstallOrGuide } from './components/install.js';
-import { esc, formatSecondsHMS, showToast } from './utils.js';
+import { openInAppLinkViewer } from './components/modal.js';
+import { esc, formatSecondsHMS, isMobileDevice, isStandaloneApp, showToast } from './utils.js';
 
 import { renderAuthGate } from './views/auth.js';
 import { renderDashboard } from './views/dashboard.js';
@@ -30,7 +36,7 @@ const ROUTES = [
   { id: 'progress', label: 'Book Progress', subtitle: 'Subject & Book Chapter Tracker', icon: 'progress', render: renderProgress },
   { id: 'revisions', label: 'Revisions & Tests', subtitle: 'R1–R4 Tracking & Practice Tests', icon: 'revisions', render: renderRevisions },
   { id: 'updates', label: 'RBSE & NCERT Updates', subtitle: 'Verified Official Announcements', icon: 'updates', render: renderUpdates },
-  { id: 'assistant', label: 'AI Prompt & Tutor', subtitle: 'Custom Prompt Dashboard & WhatsApp Tutor', icon: 'assistant', render: renderAssistant },
+  { id: 'assistant', label: 'AI Study Assistant', subtitle: 'Smart Search, Exam Prep & Personal Syllabus Tutor', icon: 'assistant', render: renderAssistant },
   { id: 'onboarding', label: 'Stream & Syllabus Setup', subtitle: 'Class, Stream, Subjects & Official Auto-Fetch', icon: 'sparkles', render: renderOnboarding },
   { id: 'settings', label: 'Profile & Account', subtitle: 'Academic Profile, Subjects & Cloud Sync', icon: 'settings', render: renderSettings },
 ];
@@ -237,6 +243,15 @@ async function bootstrap() {
         showToast('Synced your progress from Google Cloud');
       }
     },
+    onForegroundPush: async (payload) => {
+      const title = payload?.notification?.title || payload?.data?.title || 'Topper Security Alert';
+      const body = payload?.notification?.body || payload?.data?.body || 'New activity on your Topper account.';
+      const link = payload?.data?.link || '/#dashboard';
+      showToast(`${title}: ${body}`);
+      if (store.getState()?.settings?.notifications?.enabled !== false) {
+        await showSystemNotification({ title, body, tag: payload?.data?.tag || 'topper-push', link });
+      }
+    },
   });
 
   store.setCloudSyncHandler((studentState) => firebaseSync.pushStudentToCloud(studentState));
@@ -275,8 +290,15 @@ async function bootstrap() {
   document.getElementById('enable-browser-notif-btn').addEventListener('click', async () => {
     try {
       const ok = await requestDesktopNotifications();
-      store.update((draft) => { draft.settings.browserNotifications = ok; });
-      showToast(ok ? 'Desktop reminders enabled' : 'Desktop reminders blocked by browser');
+      store.update((draft) => {
+        draft.settings.browserNotifications = ok;
+        if (!draft.settings.notifications) draft.settings.notifications = {};
+        draft.settings.notifications.enabled = ok;
+      });
+      if (ok && firebaseSync.isConfigured()) {
+        await firebaseSync.registerDevicePushToken(getOrCreateDeviceInfo());
+      }
+      showToast(ok ? 'Device notifications enabled' : 'Notifications blocked — open Settings for help');
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -293,7 +315,69 @@ async function bootstrap() {
   setInterval(updateTimerDisplays, 1000);
 
   initInstallListener();
-  document.getElementById('pwa-install-btn')?.addEventListener('click', triggerInstallOrGuide);
+  const installBtn = document.getElementById('pwa-install-btn');
+  installBtn?.addEventListener('click', triggerInstallOrGuide);
+  if (installBtn && isStandaloneApp()) {
+    installBtn.classList.add('hidden');
+  }
+
+  // Phone In-App Isolation:
+  // - Laptop / Desktop browser: works normally in browser (external links open new browser tabs)
+  // - Phone (App / Standalone / Mobile): keeps ALL navigation & external links strictly inside Topper App so phone browser never launches
+  document.addEventListener('click', (e) => {
+    const anchor = e.target?.closest?.('a[href]');
+    if (!anchor) return;
+    if (!isMobileDevice() && !isStandaloneApp()) return;
+
+    const href = anchor.getAttribute('href') || '';
+    if (!href || href.startsWith('#')) {
+      const targetRoute = href.replace(/^#/, '');
+      if (targetRoute && ROUTES.some((r) => r.id === targetRoute)) {
+        e.preventDefault();
+        navigate(targetRoute);
+      }
+      return;
+    }
+
+    try {
+      const parsed = new URL(href, window.location.origin);
+      if (parsed.origin === window.location.origin) {
+        e.preventDefault();
+        const hashRoute = parsed.hash.replace(/^#/, '');
+        if (ROUTES.some((r) => r.id === hashRoute)) navigate(hashRoute);
+        return;
+      }
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        e.preventDefault();
+        openInAppLinkViewer({
+          url: parsed.href,
+          title: (anchor.textContent || 'Official Resource').trim().slice(0, 60),
+        });
+      }
+    } catch {
+      // Ignore invalid anchor URL
+    }
+  }, true);
+
+  // If opened inside Phone browser (not yet installed as standalone App), show subtle quick Install App notice bar
+  if (isMobileDevice() && !isStandaloneApp()) {
+    const existing = document.getElementById('phone-app-only-banner');
+    if (!existing) {
+      const banner = document.createElement('div');
+      banner.id = 'phone-app-only-banner';
+      banner.style.cssText = 'position:fixed;bottom:12px;left:12px;right:12px;z-index:900;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:12px;background:var(--green-800,#166534);color:#fff;box-shadow:0 8px 24px rgba(0,0,0,.22);font-size:12.5px;';
+      banner.innerHTML = `
+        <span><strong>Topper App Mode:</strong> Phone me browser ke bajay installed Topper App me chalayein.</span>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button type="button" id="banner-install-app-btn" class="btn btn-sm" style="background:#fff;color:#14532d;border:0;font-weight:700;">Install App</button>
+          <button type="button" id="banner-close-app-btn" style="background:transparent;border:0;color:#fff;font-size:16px;padding:0 4px;cursor:pointer;" aria-label="Dismiss">×</button>
+        </div>
+      `;
+      document.body.appendChild(banner);
+      banner.querySelector('#banner-install-app-btn')?.addEventListener('click', triggerInstallOrGuide);
+      banner.querySelector('#banner-close-app-btn')?.addEventListener('click', () => banner.remove());
+    }
+  }
 
   const st = store.getState();
   if (st?.updates?.autoCheckEnabled && st?.updates?.lastCheckedAt) {

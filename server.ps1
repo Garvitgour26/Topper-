@@ -152,15 +152,22 @@ while ($Listener.IsListening) {
             Send-Json $Response @{
                 ok = $true
                 firebaseConfig = $FbCfg
+                firebaseVapidKey = if ($env:FIREBASE_VAPID_KEY) { $env:FIREBASE_VAPID_KEY } else { "" }
                 hasServerAI = [bool]$env:GEMINI_API_KEY
                 hasCloudDatabase = [bool]($FbCfg -and $FbCfg.apiKey -and $FbCfg.projectId)
+                hasPushServer = [bool]($env:FIREBASE_SERVICE_ACCOUNT -and $env:FIREBASE_VAPID_KEY)
             }
+            continue
+        }
+
+        if ($Path -eq "/api/notify" -and $Request.HttpMethod -eq "POST") {
+            Send-Json $Response @{ ok = $true; mode = "local-sw"; sent = 0 }
             continue
         }
 
         if ($Path -eq "/api/ai" -and $Request.HttpMethod -eq "POST") {
             if (-not $env:GEMINI_API_KEY) {
-                Send-Json $Response @{ configured = $false; error = "Cloud AI service unavailable; using built-in study engine." } 503
+                Send-Json $Response @{ configured = $false; error = "Cloud Gemini AI key is not configured on the server yet." } 503
                 continue
             }
             try {
@@ -168,6 +175,7 @@ while ($Listener.IsListening) {
                 $RawBody = $Reader.ReadToEnd()
                 $Payload = $RawBody | ConvertFrom-Json
                 $Model = if ($Payload.model) { $Payload.model } else { "gemini-2.5-flash" }
+                $IsStream = [bool]$Payload.stream
                 $BodyJson = $Payload.body | ConvertTo-Json -Depth 20 -Compress
                 $GemUrl = "https://generativelanguage.googleapis.com/v1beta/models/${Model}:generateContent?key=$($env:GEMINI_API_KEY)"
                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
@@ -178,6 +186,24 @@ while ($Listener.IsListening) {
                 $UpStr = $Up.Content.ReadAsStringAsync().GetAwaiter().GetResult()
                 $Status = [int]$Up.StatusCode
                 $Client.Dispose()
+                if ($IsStream -and $Status -ge 200 -and $Status -lt 300) {
+                    $ParsedUp = $UpStr | ConvertFrom-Json
+                    $FullText = ""
+                    try {
+                        $Parts = $ParsedUp.candidates[0].content.parts
+                        foreach ($p in $Parts) { if ($p.text) { $FullText += $p.text } }
+                    } catch {}
+                    $SsePayload = "data: " + (@{ text = $FullText } | ConvertTo-Json -Compress) + "`n`ndata: [DONE]`n`n"
+                    $Bytes = [System.Text.Encoding]::UTF8.GetBytes($SsePayload)
+                    $Response.StatusCode = 200
+                    $Response.KeepAlive = $false
+                    $Response.ContentType = "text/event-stream; charset=utf-8"
+                    Add-SecurityHeaders $Response
+                    $Response.ContentLength64 = $Bytes.Length
+                    $Response.OutputStream.Write($Bytes, 0, $Bytes.Length)
+                    $Response.Close()
+                    continue
+                }
                 $Bytes = [System.Text.Encoding]::UTF8.GetBytes($UpStr)
                 $Response.StatusCode = $Status
                 $Response.KeepAlive = $false

@@ -1,5 +1,4 @@
-// Automatic Google Cloud / Firebase Auth & Firestore Real-Time Sync
-// Reads public Firebase Web Config automatically from /api/config (zero manual JSON for students).
+// Automatic Google Cloud / Firebase Auth, Firestore Sync & Firebase Cloud Messaging (FCM)
 
 const FB_VERSION = '10.14.1';
 
@@ -8,22 +7,28 @@ class FirebaseSyncService {
     this.app = null;
     this.auth = null;
     this.db = null;
+    this.messaging = null;
     this.user = null;
     this.sdk = null;
+    this.vapidKey = '';
     this.configured = false;
     this.hasServerAI = false;
+    this.hasPushServer = false;
     this.status = 'local'; // 'local' | 'connecting' | 'signed-out' | 'synced' | 'error'
     this.statusMessage = 'Auto-Save Active';
     this.onStatusChange = null;
     this.onAuthUser = null;
     this.onRemoteStudent = null;
+    this.onForegroundPush = null;
     this.unsubSnap = null;
+    this.unsubMsg = null;
   }
 
-  setCallbacks({ onStatusChange, onAuthUser, onRemoteStudent }) {
+  setCallbacks({ onStatusChange, onAuthUser, onRemoteStudent, onForegroundPush }) {
     this.onStatusChange = onStatusChange;
     this.onAuthUser = onAuthUser;
     this.onRemoteStudent = onRemoteStudent;
+    this.onForegroundPush = onForegroundPush;
   }
 
   setStatus(status, message) {
@@ -41,7 +46,13 @@ class FirebaseSyncService {
       import(`https://www.gstatic.com/firebasejs/${FB_VERSION}/firebase-auth.js`),
       import(`https://www.gstatic.com/firebasejs/${FB_VERSION}/firebase-firestore.js`),
     ]);
-    this.sdk = { appMod, authMod, fsMod };
+    let msgMod = null;
+    try {
+      msgMod = await import(`https://www.gstatic.com/firebasejs/${FB_VERSION}/firebase-messaging.js`);
+    } catch {
+      msgMod = null;
+    }
+    this.sdk = { appMod, authMod, fsMod, msgMod };
     return this.sdk;
   }
 
@@ -51,6 +62,8 @@ class FirebaseSyncService {
       if (!resp.ok) throw new Error('Config endpoint unavailable');
       const cfg = await resp.json();
       this.hasServerAI = Boolean(cfg.hasServerAI);
+      this.hasPushServer = Boolean(cfg.hasPushServer);
+      this.vapidKey = cfg.firebaseVapidKey || '';
 
       if (!cfg?.firebaseConfig?.apiKey || !cfg?.firebaseConfig?.projectId) {
         this.configured = false;
@@ -60,11 +73,18 @@ class FirebaseSyncService {
 
       this.configured = true;
       this.setStatus('connecting', 'Connecting Google Cloud...');
-      const { appMod, authMod, fsMod } = await this.loadSDK();
+      const { appMod, authMod, fsMod, msgMod } = await this.loadSDK();
       const existing = appMod.getApps().find((a) => a.name === 'bamnstarApp');
       this.app = existing || appMod.initializeApp(cfg.firebaseConfig, 'bamnstarApp');
       this.auth = authMod.getAuth(this.app);
       this.db = fsMod.getFirestore(this.app);
+
+      if (msgMod && (await msgMod.isSupported().catch(() => false))) {
+        this.messaging = msgMod.getMessaging(this.app);
+        this.unsubMsg = msgMod.onMessage(this.messaging, (payload) => {
+          if (this.onForegroundPush) this.onForegroundPush(payload);
+        });
+      }
 
       authMod.onAuthStateChanged(this.auth, async (user) => {
         this.user = user || null;
@@ -111,6 +131,89 @@ class FirebaseSyncService {
     );
   }
 
+  async registerDevicePushToken(deviceInfo) {
+    const tokenInfo = { fcmToken: '', savedToCloud: false };
+    if (!this.user || !this.db || !this.sdk) return tokenInfo;
+
+    try {
+      if (this.messaging && this.sdk.msgMod && this.vapidKey && Notification.permission === 'granted') {
+        const swReg = ('serviceWorker' in navigator)
+          ? await navigator.serviceWorker.ready.catch(() => null)
+          : null;
+        const fcmToken = await this.sdk.msgMod.getToken(this.messaging, {
+          vapidKey: this.vapidKey,
+          serviceWorkerRegistration: swReg || undefined,
+        });
+        if (fcmToken) tokenInfo.fcmToken = fcmToken;
+      }
+
+      const { fsMod } = this.sdk;
+      const devRef = fsMod.doc(this.db, 'users', this.user.uid, 'devices', deviceInfo.deviceId);
+      await fsMod.setDoc(
+        devRef,
+        {
+          deviceId: deviceInfo.deviceId,
+          deviceLabel: deviceInfo.deviceLabel,
+          fcmToken: tokenInfo.fcmToken,
+          active: true,
+          lastLoginAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+      tokenInfo.savedToCloud = true;
+    } catch (err) {
+      console.warn('FCM device registration skipped:', err);
+    }
+    return tokenInfo;
+  }
+
+  async sendLoginPushViaServer({ title, body, isNewDevice, deviceLabel, loginTime, currentDeviceId }) {
+    if (!this.user) return { ok: false, mode: 'local-sw' };
+    try {
+      const idToken = await this.user.getIdToken();
+      const res = await fetch('/api/notify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          title,
+          body,
+          isNewDevice,
+          deviceLabel,
+          loginTime,
+          currentDeviceId,
+        }),
+      });
+      return await res.json().catch(() => ({ ok: res.ok }));
+    } catch {
+      return { ok: false, mode: 'local-sw' };
+    }
+  }
+
+  async markDeviceLoggedOut(deviceId) {
+    if (!this.user || !this.db || !this.sdk || !deviceId) return;
+    try {
+      if (this.messaging && this.sdk.msgMod) {
+        await this.sdk.msgMod.deleteToken(this.messaging).catch(() => {});
+      }
+      const { fsMod } = this.sdk;
+      const devRef = fsMod.doc(this.db, 'users', this.user.uid, 'devices', deviceId);
+      await fsMod.setDoc(
+        devRef,
+        {
+          active: false,
+          fcmToken: '',
+          lastLogoutAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      console.warn('Device logout cleanup skipped:', err);
+    }
+  }
+
   async signInWithGoogle() {
     if (!this.auth || !this.sdk) {
       throw new Error('Google Cloud Sign-In activates once FIREBASE_WEB_CONFIG is set on the server.');
@@ -135,7 +238,10 @@ class FirebaseSyncService {
     return cred.user;
   }
 
-  async signOut() {
+  async signOut(deviceId = '') {
+    if (deviceId) {
+      await this.markDeviceLoggedOut(deviceId);
+    }
     if (this.unsubSnap) {
       this.unsubSnap();
       this.unsubSnap = null;

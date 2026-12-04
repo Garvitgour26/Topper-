@@ -1,66 +1,150 @@
 import { store, todayISO, uid } from '../store.js';
 import { computeAnalytics } from '../analytics.js';
-import { askStudyAssistantAI, runCustomAIPrompt } from '../ai.js';
+import {
+  AI_STUDY_MODES,
+  runCustomAIPrompt,
+  streamStudyAssistantAI,
+} from '../ai.js';
 import { fileToBase64, extractExcelText, extractPdfText } from '../parsers.js';
 import { icon } from '../components/icons.js';
 import { esc, renderMarkdownLite, showToast } from '../utils.js';
 
-let activeAssistantTab = 'prompt'; // 'prompt' | 'chat'
-let selectedMode = 'whatsapp';
+let activeAssistantTab = 'search'; // 'search' | 'saved' | 'prompt'
+let selectedMode = 'smart_search';
 let selectedSubjectId = '';
 let selectedChapterId = '';
-let pendingAttachments = [];
+let pendingChatAttachments = [];
+let pendingPromptAttachments = [];
 let latestResult = null;
+let showConvDrawerMobile = false;
 
-const QUICK_PROMPTS = [
-  'Check how much of my Geography syllabus I have completed.',
-  'Create a 7-day revision plan based on my pending chapters.',
-  'Find my weakest chapters and tell me why.',
-  'Generate 20 important RBSE questions from Political Science.',
-  'Check my preparation for the upcoming board examination.',
-  'Compare my current progress with my previous week\'s progress.',
-];
+let isStreaming = false;
+let streamingText = '';
+let activeAbortController = null;
+let serverAIStatus = null; // null | boolean
 
-const MODES = [
-  { id: 'whatsapp', label: 'WhatsApp Simple English' },
-  { id: 'concepts', label: 'Concept + Examples' },
-  { id: 'notes', label: 'Revision Notes' },
-  { id: 'questions', label: 'Board Questions' },
-  { id: 'mcq', label: 'MCQs & Practice' },
-  { id: 'marking', label: 'RBSE Marking Scheme' },
-  { id: 'recommend', label: 'Weak Topics & Next Study' },
-];
+async function refreshServerAIStatus(container) {
+  if (serverAIStatus !== null) return;
+  try {
+    const res = await fetch('/api/config');
+    const cfg = await res.json().catch(() => ({}));
+    serverAIStatus = Boolean(cfg?.hasServerAI);
+    const pill = container?.querySelector('#ast-provider-pill');
+    if (pill) {
+      pill.textContent = serverAIStatus ? 'Cloud Gemini AI Active' : 'Offline Syllabus Mode (Set GEMINI_API_KEY for Cloud AI)';
+      pill.className = `badge ${serverAIStatus ? 'badge-green' : 'badge-amber'}`;
+    }
+  } catch {
+    serverAIStatus = false;
+  }
+}
+
+function getSelectedSubjectObj(state) {
+  return (state.subjects || []).find((s) => s.id === selectedSubjectId) || null;
+}
+
+function getActiveConversation(state) {
+  const convs = state.aiConversations || [];
+  if (!state.activeConversationId) return null;
+  return convs.find((c) => c.id === state.activeConversationId) || null;
+}
+
+function buildDynamicQuickStarters(state) {
+  const subjects = state.subjects || [];
+  const subjObj = getSelectedSubjectObj(state) || subjects[0];
+  const s1 = subjObj?.name || 'my syllabus';
+  const s2 = subjects[1]?.name || s1;
+  const p = state.profile || {};
+  return [
+    {
+      mode: 'exam_prep',
+      label: `Exam Prep: ${s1}`,
+      prompt: `Kal mera ${s1} ka exam hai. Mere ${p.board || ''} Class ${p.className || '12th'} syllabus ke according sabse important topics, keywords, bullet short notes, 2/3/4/6 marks expected questions, MCQs aur last-minute revision plan batao.`,
+    },
+    {
+      mode: 'important_questions',
+      label: `Important Questions (${s1})`,
+      prompt: `List the most important board-pattern questions with crisp model answer points from my registered ${s1} syllabus.`,
+    },
+    {
+      mode: 'important_keywords',
+      label: `Keywords & Definitions (${s2})`,
+      prompt: `Give me the most important keywords and textbook definitions for ${s2} in ${p.medium || 'English'} medium so I can highlight them in my exam answers.`,
+    },
+    {
+      mode: 'mcq_practice',
+      label: `MCQ Practice (${s1})`,
+      prompt: `Create 8 exam-level MCQs strictly from my registered ${s1} syllabus with an answer key and brief explanations.`,
+    },
+  ];
+}
+
+function getRemainingDailyQuota(state) {
+  const usage = state.aiUsage || { date: todayISO(), count: 0, dailyLimit: 40 };
+  const used = usage.date === todayISO() ? Number(usage.count || 0) : 0;
+  const limit = Number(usage.dailyLimit || 40);
+  return { used, limit, remaining: Math.max(0, limit - used) };
+}
 
 export function renderAssistant(container, { navigate }) {
   const state = store.getState();
   const a = computeAnalytics(state);
-  if (!selectedSubjectId && state.subjects[0]) selectedSubjectId = state.subjects[0].id;
+  const p = state.profile || {};
+  if (selectedSubjectId && !(state.subjects || []).some((s) => s.id === selectedSubjectId)) {
+    selectedSubjectId = '';
+    selectedChapterId = '';
+  }
+
+  const quota = getRemainingDailyQuota(state);
+  const savedCount = (state.savedAIResponses || []).length;
+  const convCount = (state.aiConversations || []).length;
 
   container.innerHTML = `
     <div class="stack-lg">
-      <div class="card">
-        <div class="between mb-2">
+      <div class="card ast-shell-card">
+        <div class="between mb-2" style="flex-wrap:wrap;gap:10px;">
           <div>
-            <h2 class="card-title" style="font-size:17px;">AI Custom Prompt & Personal Study Assistant</h2>
+            <h2 class="card-title" style="font-size:18px;display:flex;align-items:center;gap:8px;">
+              ${icon('sparkles', 18)} AI Study Assistant &amp; Smart Search
+            </h2>
             <p class="card-sub">
-              Private to <strong>${esc(state.profile.studentName || 'Active Student')}</strong> (${esc(state.profile.stream || 'Arts')}) ·
-              Analyzes only your authorized data. Never alters completion percentages automatically.
+              Personalized for <strong>${esc(p.studentName || 'Student')}</strong> · Class <strong>${esc(p.className || '12th')}</strong> ·
+              ${esc(p.board || 'RBSE')} · ${esc(p.stream || 'Arts')} · ${esc(p.medium || 'English')} Medium (${esc(p.session || '2026–2027')})
             </p>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap;">
+            <span id="ast-provider-pill" class="badge ${serverAIStatus ? 'badge-green' : serverAIStatus === false ? 'badge-amber' : 'badge-gray'}">
+              ${serverAIStatus === null ? 'Checking AI Engine...' : serverAIStatus ? 'Cloud Gemini AI Active' : 'Offline Syllabus Mode (Set GEMINI_API_KEY)'}
+            </span>
+            <span class="badge badge-blue" title="Daily AI usage limit helps keep costs controlled">
+              Quota: ${quota.remaining}/${quota.limit} left today
+            </span>
           </div>
         </div>
 
-        <div class="tabs">
-          <button class="tab-btn ast-main-tab ${activeAssistantTab === 'prompt' ? 'active' : ''}" data-tab="prompt">Custom Prompt & Results Dashboard</button>
-          <button class="tab-btn ast-main-tab ${activeAssistantTab === 'chat' ? 'active' : ''}" data-tab="chat">Study Tutor Chat</button>
+        <div class="ast-scope-bar">
+          <span><strong>Strict Syllabus Scope:</strong> ${(state.subjects || []).length ? (state.subjects || []).map((s) => `<span class="badge badge-green" style="margin-right:4px;">${esc(s.name)}</span>`).join('') : 'No subjects selected'}</span>
+          <button type="button" id="ast-edit-scope-btn" class="btn-link" style="font-size:12px;">Edit Class / Subjects</button>
         </div>
 
-        ${activeAssistantTab === 'prompt' ? renderCustomPromptTab(state, a) : renderChatTutorTab(state)}
+        <div class="tabs" style="margin-top:10px;">
+          <button class="tab-btn ast-main-tab ${activeAssistantTab === 'search' ? 'active' : ''}" data-tab="search">Smart Search &amp; AI Chat (${convCount})</button>
+          <button class="tab-btn ast-main-tab ${activeAssistantTab === 'saved' ? 'active' : ''}" data-tab="saved">Saved Answers (${savedCount})</button>
+          <button class="tab-btn ast-main-tab ${activeAssistantTab === 'prompt' ? 'active' : ''}" data-tab="prompt">Progress Analyzer &amp; Goals</button>
+        </div>
+
+        ${activeAssistantTab === 'search'
+          ? renderSmartSearchTab(state)
+          : activeAssistantTab === 'saved'
+            ? renderSavedResponsesTab(state)
+            : renderCustomPromptTab(state, a)}
       </div>
     </div>
   `;
 
-  container.querySelector('#ast-go-settings')?.addEventListener('click', () => navigate('settings'));
+  refreshServerAIStatus(container);
 
+  container.querySelector('#ast-edit-scope-btn')?.addEventListener('click', () => navigate('settings'));
   container.querySelectorAll('.ast-main-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       activeAssistantTab = btn.dataset.tab;
@@ -68,10 +152,589 @@ export function renderAssistant(container, { navigate }) {
     });
   });
 
-  if (activeAssistantTab === 'prompt') {
-    bindCustomPromptHandlers(container, state, a);
+  if (activeAssistantTab === 'search') {
+    bindSmartSearchHandlers(container, state, { navigate });
+  } else if (activeAssistantTab === 'saved') {
+    bindSavedResponsesHandlers(container, { navigate });
   } else {
-    bindChatTutorHandlers(container, state);
+    bindCustomPromptHandlers(container, state, a, { navigate });
+  }
+}
+
+function renderSmartSearchTab(state) {
+  const convs = [...(state.aiConversations || [])].sort(
+    (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
+  );
+  const activeConv = getActiveConversation(state);
+  const messages = activeConv?.messages || [];
+  const subjects = state.subjects || [];
+  const subjectChapters = (state.chapters || []).filter((c) => !selectedSubjectId || c.subjectId === selectedSubjectId);
+  const activeModeObj = AI_STUDY_MODES.find((m) => m.id === selectedMode) || AI_STUDY_MODES[0];
+  const starters = buildDynamicQuickStarters(state);
+
+  return `
+    <div class="ast-workspace">
+      <!-- Saved Conversations Drawer -->
+      <aside id="ast-conv-sidebar" class="ast-conv-sidebar ${showConvDrawerMobile ? 'open' : ''}">
+        <div class="between mb-2">
+          <strong style="font-size:13px;">Conversations</strong>
+          <button type="button" id="ast-new-chat-btn" class="btn btn-primary btn-sm">+ New Chat</button>
+        </div>
+        <div class="ast-conv-list">
+          ${convs.length === 0 ? `
+            <div class="muted" style="font-size:12px;padding:12px 4px;">Your saved study conversations will appear here.</div>
+          ` : convs.map((c) => `
+            <div class="ast-conv-item ${c.id === activeConv?.id ? 'active' : ''}">
+              <button type="button" class="ast-conv-open" data-conv-id="${esc(c.id)}">
+                <div class="ast-conv-title">${esc(c.title || 'Study Chat')}</div>
+                <div class="ast-conv-meta">${esc((c.messages || []).length)} msg · ${new Date(c.updatedAt || c.createdAt).toLocaleDateString('en-IN')}</div>
+              </button>
+              <button type="button" class="ast-conv-del" data-conv-id="${esc(c.id)}" title="Delete chat" aria-label="Delete chat">×</button>
+            </div>
+          `).join('')}
+        </div>
+      </aside>
+
+      <!-- Main Search & Chat Area -->
+      <div class="ast-chat-main">
+        <div class="between" style="gap:8px;flex-wrap:wrap;">
+          <button type="button" id="ast-toggle-drawer-btn" class="btn btn-secondary btn-sm mobile-chat-toggle">
+            ${showConvDrawerMobile ? 'Hide Chats' : `Saved Chats (${convs.length})`}
+          </button>
+          <div class="ast-selectors">
+            <select id="ast-subj-select" class="select select-sm" aria-label="Select Registered Subject">
+              <option value="">All Registered Subjects (${subjects.length})</option>
+              ${subjects.map((s) => `<option value="${esc(s.id)}" ${selectedSubjectId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+            </select>
+            <select id="ast-ch-select" class="select select-sm" aria-label="Select Syllabus Chapter">
+              <option value="">All Chapters / General Doubt</option>
+              ${subjectChapters.map((c) => `<option value="${esc(c.id)}" ${selectedChapterId === c.id ? 'selected' : ''}>Ch ${esc(c.chapterNumber)}: ${esc(c.chapterName)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+
+        <!-- 11 Study Modes Bar -->
+        <div class="ast-modes-wrap">
+          <div class="ast-mode-pills">
+            ${AI_STUDY_MODES.map((m) => `
+              <button type="button" class="ast-mode-pill ${selectedMode === m.id ? 'active' : ''}" data-mode="${esc(m.id)}">
+                ${esc(m.label)}
+              </button>
+            `).join('')}
+          </div>
+          <div class="muted" style="font-size:11.5px;margin-top:4px;">
+            <strong>${esc(activeModeObj.label)}:</strong> ${esc(activeModeObj.short)}
+          </div>
+        </div>
+
+        <!-- Conversational Message Stream -->
+        <div id="ast-chat-box" class="chat-box ast-chat-box">
+          ${messages.length === 0 && !isStreaming ? `
+            <div class="ast-empty-hero">
+              <div class="ast-hero-badge">${icon('sparkles', 16)} Personal Syllabus Search</div>
+              <h3>What do you want to master today?</h3>
+              <p class="muted" style="max-width:560px;margin:4px auto 14px;">
+                Ask any doubt, exam preparation prompt, or chapter question. Answers stay strictly within your registered subjects
+                (<strong>${esc(subjects.map((s) => s.name).join(', ') || 'None')}</strong>) in <strong>${esc(state.profile?.medium || 'English')} Medium</strong>.
+              </p>
+              <div class="ast-starter-grid">
+                ${starters.map((st, idx) => `
+                  <button type="button" class="ast-starter-card" data-starter-idx="${idx}">
+                    <span class="badge badge-green" style="font-size:10.5px;">${esc(AI_STUDY_MODES.find((m) => m.id === st.mode)?.label || 'Study')}</span>
+                    <div style="font-weight:600;margin-top:4px;font-size:13px;">${esc(st.label)}</div>
+                    <div class="muted" style="font-size:11.5px;margin-top:2px;">${esc(st.prompt.slice(0, 88))}${st.prompt.length > 88 ? '…' : ''}</div>
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+          ` : `
+            ${messages.map((msg, idx) => renderChatMessageBubble(msg, idx, state)).join('')}
+            ${isStreaming ? `
+              <div class="chat-msg assistant ast-streaming-msg" id="ast-streaming-bubble">
+                <div class="ast-msg-meta">
+                  <span class="badge badge-blue">${esc(activeModeObj.label)}</span>
+                  <span class="ast-typing-dots"><span></span><span></span><span></span></span>
+                </div>
+                <div id="ast-streaming-body" class="ast-msg-content">
+                  ${streamingText ? renderMarkdownLite(streamingText) : '<span class="muted">Analyzing your registered syllabus &amp; generating answer...</span>'}
+                </div>
+              </div>
+            ` : ''}
+          `}
+        </div>
+
+        <!-- Pending Attachments Preview -->
+        ${pendingChatAttachments.length ? `
+          <div class="row" style="gap:8px;flex-wrap:wrap;padding:6px 10px;background:var(--bg-subtle);border-radius:8px;">
+            <span class="muted" style="font-size:12px;">Attached: ${pendingChatAttachments.map((f) => esc(f.name)).join(', ')}</span>
+            <button type="button" id="ast-clear-chat-files" class="btn-link" style="font-size:12px;color:var(--red-600);">Clear</button>
+          </div>
+        ` : ''}
+
+        <!-- Modern Smart Search / Prompt Composer -->
+        <form id="ast-form" class="ast-composer">
+          <input id="ast-chat-file-input" type="file" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.csv" class="hidden" />
+          <button type="button" id="ast-chat-attach-btn" class="icon-btn" title="Attach notes / PDF / question paper photo" aria-label="Attach file">
+            ${icon('upload', 16)}
+          </button>
+          <textarea
+            id="ast-input"
+            class="ast-composer-input"
+            rows="2"
+            placeholder="Search syllabus, ask a follow-up, or type: Kal mera exam hai, important topics &amp; questions batao..."
+            ${isStreaming ? 'disabled' : ''}
+          ></textarea>
+          ${isStreaming ? `
+            <button id="ast-stop-btn" type="button" class="btn btn-danger btn-sm">Stop</button>
+          ` : `
+            <button id="ast-send-btn" type="submit" class="btn btn-primary btn-sm">${icon('sparkles', 15)} Ask AI</button>
+          `}
+        </form>
+      </div>
+    </div>
+  `;
+}
+
+function renderChatMessageBubble(msg, idx, state) {
+  if (msg.role === 'user') {
+    return `
+      <div class="chat-msg user">
+        <div class="ast-msg-meta" style="color:rgba(255,255,255,.85);">
+          <span>You</span>
+          ${msg.mode ? `<span>· ${esc(AI_STUDY_MODES.find((m) => m.id === msg.mode)?.label || msg.mode)}</span>` : ''}
+          ${msg.subjectName ? `<span>· ${esc(msg.subjectName)}</span>` : ''}
+        </div>
+        <div>${esc(msg.content)}</div>
+      </div>
+    `;
+  }
+
+  const modeLabel = AI_STUDY_MODES.find((m) => m.id === msg.mode)?.label || 'AI Answer';
+  const isSaved = (state.savedAIResponses || []).some((r) => r.sourceMsgId === msg.id);
+  const badgeText = msg.isError
+    ? 'Error'
+    : msg.isOfflineFallback
+      ? 'Offline Syllabus Mode'
+      : 'Gemini Cloud AI';
+  const badgeCls = msg.isError ? 'badge-red' : msg.isOfflineFallback ? 'badge-amber' : 'badge-green';
+
+  return `
+    <div class="chat-msg assistant">
+      <div class="ast-msg-meta">
+        <span class="badge ${badgeCls}">${esc(badgeText)}</span>
+        <span class="badge badge-gray">${esc(modeLabel)}</span>
+        ${msg.subjectName ? `<span class="badge badge-blue">${esc(msg.subjectName)}</span>` : ''}
+      </div>
+      <div class="ast-msg-content">${renderMarkdownLite(msg.content)}</div>
+      <div class="ast-msg-actions">
+        <button type="button" class="btn-link ast-copy-msg" data-msg-idx="${idx}">Copy</button>
+        ${!msg.isError ? `
+          <button type="button" class="btn-link ast-save-msg" data-msg-idx="${idx}">${isSaved ? 'Saved ✓' : 'Save Answer'}</button>
+          <button type="button" class="btn-link ast-notebook-msg" data-msg-idx="${idx}">Add to Notebook</button>
+        ` : `
+          <button type="button" class="btn-link ast-retry-msg" data-msg-idx="${idx}" style="color:var(--green-700);">Retry</button>
+        `}
+      </div>
+    </div>
+  `;
+}
+
+function renderSavedResponsesTab(state) {
+  const saved = state.savedAIResponses || [];
+  if (!saved.length) {
+    return `
+      <div class="empty-mini" style="margin-top:14px;">
+        <strong>No saved AI responses yet.</strong>
+        <p class="muted mt-1">Ask any question in Smart Search &amp; AI Chat and click <strong>Save Answer</strong> to revisit important topics, keywords, or exam notes anytime offline.</p>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="stack-md" style="margin-top:14px;">
+      ${saved.map((item) => `
+        <div class="card" style="background:var(--bg-canvas);">
+          <div class="between mb-2" style="gap:8px;flex-wrap:wrap;">
+            <div>
+              <div class="row" style="gap:6px;flex-wrap:wrap;">
+                <span class="badge badge-green">${esc(item.subjectName || 'Registered Syllabus')}</span>
+                <span class="badge badge-gray">${esc(AI_STUDY_MODES.find((m) => m.id === item.mode)?.label || item.mode || 'Study')}</span>
+                <span class="muted" style="font-size:11.5px;">${new Date(item.createdAt).toLocaleString('en-IN')}</span>
+              </div>
+              <h4 style="margin:6px 0 0;">${esc(item.title || item.prompt || 'Saved Answer')}</h4>
+            </div>
+            <div class="row" style="gap:6px;">
+              <button type="button" class="btn btn-secondary btn-sm saved-copy-btn" data-id="${esc(item.id)}">Copy</button>
+              <button type="button" class="btn btn-danger btn-sm saved-del-btn" data-id="${esc(item.id)}">${icon('trash', 13)}</button>
+            </div>
+          </div>
+          <div style="font-size:13.5px;line-height:1.6;">${renderMarkdownLite(item.content)}</div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function bindSavedResponsesHandlers(container, { navigate }) {
+  container.querySelectorAll('.saved-copy-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const item = (store.getState().savedAIResponses || []).find((r) => r.id === btn.dataset.id);
+      if (!item) return;
+      try {
+        await navigator.clipboard.writeText(item.content);
+        showToast('Saved answer copied');
+      } catch {
+        showToast('Could not copy automatically', 'error');
+      }
+    });
+  });
+
+  container.querySelectorAll('.saved-del-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      store.update((draft) => {
+        draft.savedAIResponses = (draft.savedAIResponses || []).filter((r) => r.id !== btn.dataset.id);
+      });
+      showToast('Removed saved answer');
+    });
+  });
+}
+
+function bindSmartSearchHandlers(container, state, { navigate }) {
+  const chatBox = container.querySelector('#ast-chat-box');
+  if (chatBox) chatBox.scrollTop = chatBox.scrollHeight;
+
+  const starters = buildDynamicQuickStarters(state);
+
+  container.querySelector('#ast-toggle-drawer-btn')?.addEventListener('click', () => {
+    showConvDrawerMobile = !showConvDrawerMobile;
+    renderAssistant(container, { navigate });
+  });
+
+  container.querySelector('#ast-new-chat-btn')?.addEventListener('click', () => {
+    if (isStreaming) return;
+    showConvDrawerMobile = false;
+    store.update((draft) => {
+      draft.activeConversationId = null;
+    });
+  });
+
+  container.querySelectorAll('.ast-conv-open').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (isStreaming) return;
+      const cid = btn.dataset.convId;
+      const conv = (store.getState().aiConversations || []).find((c) => c.id === cid);
+      if (!conv) return;
+      showConvDrawerMobile = false;
+      if (conv.mode) selectedMode = conv.mode;
+      if (conv.subjectId !== undefined) selectedSubjectId = conv.subjectId;
+      store.update((draft) => {
+        draft.activeConversationId = cid;
+      });
+    });
+  });
+
+  container.querySelectorAll('.ast-conv-del').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (isStreaming) return;
+      const cid = btn.dataset.convId;
+      store.update((draft) => {
+        draft.aiConversations = (draft.aiConversations || []).filter((c) => c.id !== cid);
+        if (draft.activeConversationId === cid) {
+          draft.activeConversationId = draft.aiConversations[0]?.id || null;
+        }
+      });
+      showToast('Conversation deleted');
+    });
+  });
+
+  container.querySelector('#ast-subj-select')?.addEventListener('change', (e) => {
+    selectedSubjectId = e.target.value;
+    selectedChapterId = '';
+    renderAssistant(container, { navigate });
+  });
+
+  container.querySelector('#ast-ch-select')?.addEventListener('change', (e) => {
+    selectedChapterId = e.target.value;
+  });
+
+  container.querySelectorAll('.ast-mode-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      selectedMode = btn.dataset.mode;
+      renderAssistant(container, { navigate });
+    });
+  });
+
+  container.querySelectorAll('.ast-starter-card').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const starter = starters[Number(btn.dataset.starterIdx)];
+      if (!starter) return;
+      selectedMode = starter.mode;
+      sendConversationPrompt(starter.prompt);
+    });
+  });
+
+  const fileInput = container.querySelector('#ast-chat-file-input');
+  container.querySelector('#ast-chat-attach-btn')?.addEventListener('click', () => fileInput?.click());
+  container.querySelector('#ast-clear-chat-files')?.addEventListener('click', () => {
+    pendingChatAttachments = [];
+    renderAssistant(container, { navigate });
+  });
+
+  fileInput?.addEventListener('change', async () => {
+    for (const file of Array.from(fileInput.files || [])) {
+      const ext = file.name.split('.').pop().toLowerCase();
+      try {
+        if (['png', 'jpg', 'jpeg', 'webp'].includes(ext)) {
+          pendingChatAttachments.push({
+            name: file.name,
+            mimeType: file.type || `image/${ext === 'jpg' ? 'jpeg' : ext}`,
+            base64: await fileToBase64(file),
+          });
+        } else if (ext === 'pdf') {
+          let txt = '';
+          try { txt = await extractPdfText(file); } catch { txt = ''; }
+          pendingChatAttachments.push({
+            name: file.name,
+            mimeType: 'application/pdf',
+            base64: await fileToBase64(file),
+            extractedText: txt,
+          });
+        } else {
+          pendingChatAttachments.push({ name: file.name, extractedText: await file.text() });
+        }
+      } catch (err) {
+        showToast(`Failed to attach ${file.name}: ${err.message}`, 'error');
+      }
+    }
+    fileInput.value = '';
+    renderAssistant(container, { navigate });
+  });
+
+  const inputEl = container.querySelector('#ast-input');
+  inputEl?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      container.querySelector('#ast-form')?.requestSubmit();
+    }
+  });
+
+  container.querySelector('#ast-stop-btn')?.addEventListener('click', () => {
+    activeAbortController?.abort();
+  });
+
+  container.querySelector('#ast-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = String(inputEl?.value || '').trim();
+    if (!text || isStreaming) return;
+    inputEl.value = '';
+    sendConversationPrompt(text);
+  });
+
+  container.querySelectorAll('.ast-copy-msg').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const conv = getActiveConversation(store.getState());
+      const msg = conv?.messages?.[Number(btn.dataset.msgIdx)];
+      if (!msg) return;
+      try {
+        await navigator.clipboard.writeText(msg.content);
+        showToast('Answer copied to clipboard');
+      } catch {
+        showToast('Copy not supported here', 'error');
+      }
+    });
+  });
+
+  container.querySelectorAll('.ast-save-msg').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const curState = store.getState();
+      const conv = getActiveConversation(curState);
+      const idx = Number(btn.dataset.msgIdx);
+      const msg = conv?.messages?.[idx];
+      if (!msg) return;
+      if ((curState.savedAIResponses || []).some((r) => r.sourceMsgId === msg.id)) {
+        showToast('Already saved in Saved Answers');
+        return;
+      }
+      const prevUser = conv.messages.slice(0, idx).reverse().find((m) => m.role === 'user');
+      store.update((draft) => {
+        if (!Array.isArray(draft.savedAIResponses)) draft.savedAIResponses = [];
+        draft.savedAIResponses.unshift({
+          id: uid('sres'),
+          sourceMsgId: msg.id,
+          title: (prevUser?.content || conv.title || 'Saved AI Answer').slice(0, 90),
+          prompt: prevUser?.content || '',
+          mode: msg.mode || selectedMode,
+          subjectName: msg.subjectName || 'Registered Syllabus',
+          content: msg.content,
+          createdAt: new Date().toISOString(),
+        });
+      });
+      showToast('Response saved! Revisit anytime under Saved Answers');
+    });
+  });
+
+  container.querySelectorAll('.ast-notebook-msg').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const curState = store.getState();
+      const conv = getActiveConversation(curState);
+      const idx = Number(btn.dataset.msgIdx);
+      const msg = conv?.messages?.[idx];
+      if (!msg) return;
+      const prevUser = conv.messages.slice(0, idx).reverse().find((m) => m.role === 'user');
+      const subj = curState.subjects.find((s) => s.name === msg.subjectName) || curState.subjects[0];
+      store.update((draft) => {
+        if (!draft.notebooks) draft.notebooks = { sources: [], outputs: [] };
+        draft.notebooks.sources.unshift({
+          id: uid('src'),
+          subjectId: subj?.id || '',
+          title: `AI Note: ${(prevUser?.content || conv.title || 'Study Answer').slice(0, 48)}`,
+          type: 'text',
+          content: msg.content,
+          selected: true,
+          createdAt: new Date().toISOString(),
+        });
+      });
+      showToast('Added to NotebookLM Studio Sources');
+    });
+  });
+
+  container.querySelectorAll('.ast-retry-msg').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const conv = getActiveConversation(store.getState());
+      const idx = Number(btn.dataset.msgIdx);
+      const prevUser = conv?.messages?.slice(0, idx).reverse().find((m) => m.role === 'user');
+      if (prevUser?.content && !isStreaming) {
+        sendConversationPrompt(prevUser.content);
+      }
+    });
+  });
+
+  async function sendConversationPrompt(text) {
+    const curState = store.getState();
+    const quota = getRemainingDailyQuota(curState);
+    if (quota.remaining <= 0) {
+      showToast(`Daily AI limit (${quota.limit} queries) reached to manage API cost. Resets tomorrow!`, 'error');
+      return;
+    }
+
+    const subjObj = getSelectedSubjectObj(curState);
+    const subjectLabel = subjObj?.name || (curState.subjects?.length ? 'All Registered Subjects' : 'General');
+    const a = computeAnalytics(curState);
+    const nowIso = new Date().toISOString();
+
+    let convId = curState.activeConversationId;
+    const attachmentsToSend = [...pendingChatAttachments];
+    pendingChatAttachments = [];
+
+    store.update((draft) => {
+      if (!Array.isArray(draft.aiConversations)) draft.aiConversations = [];
+      let conv = convId ? draft.aiConversations.find((c) => c.id === convId) : null;
+      if (!conv) {
+        convId = uid('conv');
+        conv = {
+          id: convId,
+          title: text.slice(0, 56),
+          mode: selectedMode,
+          subjectId: selectedSubjectId,
+          chapterId: selectedChapterId,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          messages: [],
+        };
+        draft.aiConversations.unshift(conv);
+        draft.activeConversationId = convId;
+      }
+      conv.updatedAt = nowIso;
+      conv.mode = selectedMode;
+      conv.messages.push({
+        id: uid('msg'),
+        role: 'user',
+        mode: selectedMode,
+        subjectName: subjectLabel,
+        content: text,
+        createdAt: nowIso,
+      });
+    });
+
+    isStreaming = true;
+    streamingText = '';
+    activeAbortController = new AbortController();
+    renderAssistant(container, { navigate });
+
+    const historyForModel = (getActiveConversation(store.getState())?.messages || []).slice(0, -1);
+
+    try {
+      const result = await streamStudyAssistantAI(store.getState(), {
+        userMessage: text,
+        mode: selectedMode,
+        subjectId: selectedSubjectId,
+        chapterId: selectedChapterId,
+        analytics: a,
+        chatHistory: historyForModel,
+        attachments: attachmentsToSend,
+        signal: activeAbortController.signal,
+        onToken: (accumulated) => {
+          streamingText = accumulated;
+          const bodyEl = container.querySelector('#ast-streaming-body');
+          const boxEl = container.querySelector('#ast-chat-box');
+          if (bodyEl) bodyEl.innerHTML = renderMarkdownLite(accumulated);
+          if (boxEl) boxEl.scrollTop = boxEl.scrollHeight;
+        },
+      });
+
+      serverAIStatus = !result.isOfflineFallback;
+      isStreaming = false;
+      streamingText = '';
+      activeAbortController = null;
+
+      store.update((draft) => {
+        const conv = (draft.aiConversations || []).find((c) => c.id === convId);
+        if (conv) {
+          conv.updatedAt = new Date().toISOString();
+          conv.messages.push({
+            id: uid('msg'),
+            role: 'assistant',
+            mode: selectedMode,
+            subjectName: subjectLabel,
+            content: result.text,
+            isOfflineFallback: Boolean(result.isOfflineFallback),
+            createdAt: new Date().toISOString(),
+          });
+          draft.assistantHistory = conv.messages;
+        }
+        if (!result.isOfflineFallback) {
+          const today = todayISO();
+          const prevCount = draft.aiUsage?.date === today ? Number(draft.aiUsage.count || 0) : 0;
+          draft.aiUsage = { date: today, count: prevCount + 1, dailyLimit: Number(draft.aiUsage?.dailyLimit || 40) };
+        }
+      });
+    } catch (err) {
+      const partial = streamingText;
+      isStreaming = false;
+      streamingText = '';
+      activeAbortController = null;
+      const aborted = err.name === 'AbortError';
+
+      store.update((draft) => {
+        const conv = (draft.aiConversations || []).find((c) => c.id === convId);
+        if (conv) {
+          conv.updatedAt = new Date().toISOString();
+          conv.messages.push({
+            id: uid('msg'),
+            role: 'assistant',
+            mode: selectedMode,
+            subjectName: subjectLabel,
+            content: aborted
+              ? (partial ? `${partial}\n\n*(Stopped by student)*` : '*(Generation stopped)*')
+              : `**AI Request Error:** ${err.message}`,
+            isError: !aborted,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      });
+      if (!aborted) showToast(err.message || 'AI request failed', 'error');
+    }
   }
 }
 
@@ -81,41 +744,31 @@ function renderCustomPromptTab(state, a) {
   const shownResult = latestResult || savedResults[0] || null;
 
   return `
-    <div class="stack-lg">
-      <!-- Prompt Box + File Attachment -->
+    <div class="stack-lg" style="margin-top:14px;">
       <form id="custom-ai-form" class="stack-md">
         <div class="form-group">
-          <label class="form-label">Enter Your Custom Study Instruction</label>
-          <textarea id="custom-prompt-input" class="textarea" style="min-height:92px;" placeholder="e.g. Check how much of my Geography syllabus I have completed, or attach a PDF/image and ask AI to analyze it..."></textarea>
+          <label class="form-label">Analyze Your Study Progress &amp; Attached Material</label>
+          <textarea id="custom-prompt-input" class="textarea" style="min-height:88px;" placeholder="e.g. Find my weakest chapters across my subjects and suggest today's targets, or attach notes/PDF..."></textarea>
         </div>
 
-        <!-- Quick Prompts -->
-        <div class="row" style="gap:6px;">
-          ${QUICK_PROMPTS.map((qp) => `
-            <button type="button" class="btn btn-ghost btn-sm cp-quick-btn" data-prompt="${esc(qp)}" style="font-size:11.5px;">${esc(qp)}</button>
-          `).join('')}
-        </div>
-
-        <!-- Attachments & Actions -->
-        <div class="between" style="padding:10px 14px;background:var(--bg-subtle);border-radius:10px;">
+        <div class="between" style="padding:10px 14px;background:var(--bg-subtle);border-radius:10px;flex-wrap:wrap;gap:8px;">
           <div class="row">
             <input id="cp-file-input" type="file" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.xlsx,.xls,.csv,.txt" class="hidden" />
             <button type="button" id="cp-attach-btn" class="btn btn-ghost btn-sm">${icon('upload', 15)} Attach PDF / Image / Doc</button>
-            <span class="muted">${pendingAttachments.length ? pendingAttachments.map((f) => esc(f.name)).join(', ') : 'No files attached'}</span>
-            ${pendingAttachments.length ? `<button type="button" id="cp-clear-files" class="btn-link" style="color:var(--red-600)">Clear</button>` : ''}
+            <span class="muted">${pendingPromptAttachments.length ? pendingPromptAttachments.map((f) => esc(f.name)).join(', ') : 'No files attached'}</span>
+            ${pendingPromptAttachments.length ? `<button type="button" id="cp-clear-files" class="btn-link" style="color:var(--red-600)">Clear</button>` : ''}
           </div>
           <div class="row">
             <button type="button" id="cp-save-prompt-btn" class="btn btn-secondary btn-sm">Save Prompt</button>
-            <button type="submit" id="cp-run-btn" class="btn btn-primary btn-sm">${icon('sparkles', 15)} Run AI Analysis</button>
+            <button type="submit" id="cp-run-btn" class="btn btn-primary btn-sm">${icon('sparkles', 15)} Analyze Progress</button>
           </div>
         </div>
       </form>
 
-      <!-- Saved Prompts Library -->
       ${savedPrompts.length ? `
         <div>
           <h4 style="margin:0 0 8px;">Saved Prompts (${savedPrompts.length})</h4>
-          <div class="row" style="gap:8px;">
+          <div class="row" style="gap:8px;flex-wrap:wrap;">
             ${savedPrompts.map((sp) => `
               <div class="row" style="padding:5px 10px;border:1px solid var(--border);border-radius:9px;background:var(--bg-surface);">
                 <button type="button" class="btn-link cp-reuse-btn" data-id="${esc(sp.id)}">${esc(sp.prompt.slice(0, 52))}${sp.prompt.length > 52 ? '…' : ''}</button>
@@ -126,9 +779,8 @@ function renderCustomPromptTab(state, a) {
         </div>
       ` : ''}
 
-      <!-- AI Results Dashboard -->
       ${shownResult ? renderAIResultDashboard(shownResult, a, savedResults) : `
-        <div class="empty-mini">Run a custom prompt above to generate your structured AI Results Dashboard.</div>
+        <div class="empty-mini">Run an analysis prompt above to check completion gaps, weak chapters, and auto-create Daily Routine targets.</div>
       `}
     </div>
   `;
@@ -138,14 +790,14 @@ function renderAIResultDashboard(res, a, savedResults) {
   const isAlreadySaved = savedResults.some((r) => r.id === res.id);
   return `
     <div class="stack-md" style="border-top:1px solid var(--border);padding-top:16px;">
-      <div class="between">
+      <div class="between" style="flex-wrap:wrap;gap:8px;">
         <div>
-          <span class="badge badge-blue">AI Analysis / Estimate</span>
-          <span class="badge badge-green" style="margin-left:6px;">Actual Recorded Syllabus: ${a.overallCompletionPct}% (${a.completedChapters}/${a.totalChapters})</span>
-          <div class="muted mt-1">Prompt: "${esc(res.prompt)}" · Actual Data Updated: ${new Date(a.lastUpdatedAt).toLocaleString('en-IN')}</div>
+          <span class="badge badge-blue">Progress Analysis</span>
+          <span class="badge badge-green" style="margin-left:6px;">Syllabus: ${a.overallCompletionPct}% (${a.completedChapters}/${a.totalChapters})</span>
+          <div class="muted mt-1">Prompt: "${esc(res.prompt)}"</div>
         </div>
         <div class="row">
-          ${!isAlreadySaved ? `<button id="cp-save-result-btn" class="btn btn-primary btn-sm">Save Result to Dashboard</button>` : '<span class="badge badge-green">Saved to Dashboard</span>'}
+          ${!isAlreadySaved ? `<button id="cp-save-result-btn" class="btn btn-primary btn-sm">Save Result</button>` : '<span class="badge badge-green">Saved</span>'}
         </div>
       </div>
 
@@ -163,14 +815,6 @@ function renderAIResultDashboard(res, a, savedResults) {
           <h4 style="margin:0 0 8px;">Recommended Actions</h4>
           ${listOrEmpty(res.recommendedActions, 'No actions suggested.')}
         </div>
-        <div class="card">
-          <h4 style="margin:0 0 8px;color:var(--green-800);">Completed Topics (Actual Student Data)</h4>
-          ${listOrEmpty(res.completedTopics, 'No completed topics marked yet.')}
-        </div>
-        <div class="card">
-          <h4 style="margin:0 0 8px;color:var(--amber-700);">Pending Topics & Weak Areas</h4>
-          ${listOrEmpty([...(res.pendingTopics || []), ...(res.weakAreas || [])], 'No pending or weak areas flagged.')}
-        </div>
       </div>
 
       ${(res.suggestedNextTargets || []).length ? `
@@ -178,25 +822,9 @@ function renderAIResultDashboard(res, a, savedResults) {
           <h4 style="margin:0 0 8px;">Suggested Next Targets</h4>
           <div class="stack-sm">
             ${res.suggestedNextTargets.map((t, idx) => `
-              <div class="between" style="padding:8px 12px;border:1px solid var(--border);border-radius:8px;">
+              <div class="between" style="padding:8px 12px;border:1px solid var(--border);border-radius:8px;gap:8px;flex-wrap:wrap;">
                 <span><strong>${esc(t.subjectName)}:</strong> ${esc(t.title)}</span>
                 <button type="button" class="btn btn-secondary btn-sm cp-add-goal-btn" data-idx="${idx}">+ Add to Today's Routine</button>
-              </div>
-            `).join('')}
-          </div>
-        </div>
-      ` : ''}
-
-      ${savedResults.length > 1 ? `
-        <div>
-          <h4 style="margin:0 0 8px;">Saved AI Insights History (${savedResults.length})</h4>
-          <div class="stack-sm">
-            ${savedResults.map((sr) => `
-              <div class="between" style="padding:8px 12px;border:1px solid var(--border);border-radius:8px;">
-                <button type="button" class="btn-link cp-load-saved-res" data-id="${esc(sr.id)}" style="text-align:left;">
-                  ${esc(sr.prompt.slice(0, 70))} (${new Date(sr.createdAt).toLocaleDateString('en-IN')})
-                </button>
-                <button type="button" class="btn btn-danger btn-sm cp-del-saved-res" data-id="${esc(sr.id)}">${icon('trash', 13)}</button>
               </div>
             `).join('')}
           </div>
@@ -211,69 +839,46 @@ function listOrEmpty(arr, emptyText) {
   return `<ul style="margin:0;padding-left:18px;">${arr.map((item) => `<li style="margin-bottom:4px;">${esc(item)}</li>`).join('')}</ul>`;
 }
 
-function bindCustomPromptHandlers(container, state, a) {
+function bindCustomPromptHandlers(container, state, a, { navigate }) {
   const promptInput = container.querySelector('#custom-prompt-input');
   const fileInput = container.querySelector('#cp-file-input');
 
-  container.querySelectorAll('.cp-quick-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      promptInput.value = btn.dataset.prompt;
-      promptInput.focus();
-    });
-  });
-
-  container.querySelector('#cp-attach-btn').addEventListener('click', () => fileInput.click());
+  container.querySelector('#cp-attach-btn')?.addEventListener('click', () => fileInput?.click());
   container.querySelector('#cp-clear-files')?.addEventListener('click', () => {
-    pendingAttachments = [];
-    renderAssistant(container, { navigate: () => {} });
+    pendingPromptAttachments = [];
+    renderAssistant(container, { navigate });
   });
 
-  fileInput.addEventListener('change', async () => {
-    const files = Array.from(fileInput.files || []);
-    for (const file of files) {
+  fileInput?.addEventListener('change', async () => {
+    for (const file of Array.from(fileInput.files || [])) {
       const ext = file.name.split('.').pop().toLowerCase();
       try {
         if (['png', 'jpg', 'jpeg', 'webp'].includes(ext)) {
-          pendingAttachments.push({
-            name: file.name,
-            mimeType: file.type || `image/${ext === 'jpg' ? 'jpeg' : ext}`,
-            base64: await fileToBase64(file),
-          });
+          pendingPromptAttachments.push({ name: file.name, mimeType: file.type || `image/${ext === 'jpg' ? 'jpeg' : ext}`, base64: await fileToBase64(file) });
         } else if (ext === 'pdf') {
           let txt = '';
           try { txt = await extractPdfText(file); } catch { txt = ''; }
-          pendingAttachments.push({
-            name: file.name,
-            mimeType: 'application/pdf',
-            base64: await fileToBase64(file),
-            extractedText: txt,
-          });
+          pendingPromptAttachments.push({ name: file.name, mimeType: 'application/pdf', base64: await fileToBase64(file), extractedText: txt });
         } else if (['xlsx', 'xls', 'csv'].includes(ext)) {
-          pendingAttachments.push({
-            name: file.name,
-            extractedText: await extractExcelText(file),
-          });
+          pendingPromptAttachments.push({ name: file.name, extractedText: await extractExcelText(file) });
         } else {
-          pendingAttachments.push({
-            name: file.name,
-            extractedText: await file.text(),
-          });
+          pendingPromptAttachments.push({ name: file.name, extractedText: await file.text() });
         }
       } catch (err) {
         showToast(`Failed to read ${file.name}: ${err.message}`, 'error');
       }
     }
     fileInput.value = '';
-    renderAssistant(container, { navigate: () => {} });
+    renderAssistant(container, { navigate });
   });
 
-  container.querySelector('#cp-save-prompt-btn').addEventListener('click', () => {
+  container.querySelector('#cp-save-prompt-btn')?.addEventListener('click', () => {
     const text = promptInput.value.trim();
     if (!text) return showToast('Enter a prompt first', 'error');
     store.update((draft) => {
       draft.savedPrompts.unshift({ id: uid('prm'), prompt: text, createdAt: new Date().toISOString() });
     });
-    showToast('Prompt saved for reuse');
+    showToast('Prompt saved');
   });
 
   container.querySelectorAll('.cp-reuse-btn').forEach((btn) => {
@@ -291,7 +896,7 @@ function bindCustomPromptHandlers(container, state, a) {
     });
   });
 
-  container.querySelector('#custom-ai-form').addEventListener('submit', async (e) => {
+  container.querySelector('#custom-ai-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const text = promptInput.value.trim();
     if (!text) return showToast('Please enter a prompt', 'error');
@@ -300,23 +905,14 @@ function bindCustomPromptHandlers(container, state, a) {
     runBtn.textContent = 'Analyzing...';
 
     try {
-      const res = await runCustomAIPrompt(state, {
-        prompt: text,
-        attachments: pendingAttachments,
-        analytics: a,
-      });
-      latestResult = {
-        id: uid('air'),
-        prompt: text,
-        ...res,
-        createdAt: new Date().toISOString(),
-      };
-      pendingAttachments = [];
-      renderAssistant(container, { navigate: () => {} });
+      const res = await runCustomAIPrompt(state, { prompt: text, attachments: pendingPromptAttachments, analytics: a });
+      latestResult = { id: uid('air'), prompt: text, ...res, createdAt: new Date().toISOString() };
+      pendingPromptAttachments = [];
+      renderAssistant(container, { navigate });
     } catch (err) {
       showToast(err.message, 'error');
       runBtn.disabled = false;
-      runBtn.textContent = 'Run AI Analysis';
+      runBtn.textContent = 'Analyze Progress';
     }
   });
 
@@ -325,26 +921,7 @@ function bindCustomPromptHandlers(container, state, a) {
     store.update((draft) => {
       draft.savedAIResults.unshift(latestResult);
     });
-    showToast('AI analysis saved to your personal dashboard');
-  });
-
-  container.querySelectorAll('.cp-load-saved-res').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const found = state.savedAIResults.find((r) => r.id === btn.dataset.id);
-      if (found) {
-        latestResult = found;
-        renderAssistant(container, { navigate: () => {} });
-      }
-    });
-  });
-
-  container.querySelectorAll('.cp-del-saved-res').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      store.update((draft) => {
-        draft.savedAIResults = draft.savedAIResults.filter((r) => r.id !== btn.dataset.id);
-      });
-      if (latestResult?.id === btn.dataset.id) latestResult = null;
-    });
+    showToast('AI analysis saved');
   });
 
   container.querySelectorAll('.cp-add-goal-btn').forEach((btn) => {
@@ -366,177 +943,7 @@ function bindCustomPromptHandlers(container, state, a) {
           completed: false,
         });
       });
-      showToast('Added target to today\'s Daily Routine');
+      showToast('Added target to Today\'s Routine');
     });
   });
-}
-
-function renderChatTutorTab(state) {
-  const subjectChapters = state.chapters.filter((c) => !selectedSubjectId || c.subjectId === selectedSubjectId);
-  return `
-    <div class="stack-md">
-      <div class="between">
-        <span class="muted">WhatsApp-style simple English explanations, NCERT examples, and RBSE marking scheme answers</span>
-        <button id="ast-clear-chat" class="btn btn-ghost btn-sm">Clear Chat</button>
-      </div>
-
-      <div class="form-grid">
-        <div class="form-group">
-          <label class="form-label">Subject Focus</label>
-          <select id="ast-subj-select" class="select">
-            <option value="">All Subjects</option>
-            ${state.subjects.map((s) => `<option value="${esc(s.id)}" ${selectedSubjectId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
-          </select>
-        </div>
-        <div class="form-group">
-          <label class="form-label">Chapter Context (from your syllabus)</label>
-          <select id="ast-ch-select" class="select">
-            <option value="">General / No specific chapter</option>
-            ${subjectChapters.map((c) => `<option value="${esc(c.id)}" ${selectedChapterId === c.id ? 'selected' : ''}>Ch ${esc(c.chapterNumber)}: ${esc(c.chapterName)} (${esc(c.status)})</option>`).join('')}
-          </select>
-        </div>
-      </div>
-
-      <div class="row" style="gap:6px;">
-        ${MODES.map((m) => `
-          <button class="tab-btn ast-mode-btn ${selectedMode === m.id ? 'active' : ''}" data-mode="${m.id}" style="font-size:12px;padding:6px 11px;border:1px solid var(--border);">${esc(m.label)}</button>
-        `).join('')}
-      </div>
-
-      <div id="ast-chat-box" class="chat-box">
-        ${state.assistantHistory.length === 0 ? `
-          <div class="empty-mini" style="margin:auto;">
-            <strong>Ask anything from ${esc(state.subjects.map((s) => s.name).join(', '))}!</strong>
-            <p class="muted mt-1">Select a chapter & mode above, or try a quick prompt.</p>
-            <div class="row mt-2" style="justify-content:center;">
-              <button class="btn btn-secondary btn-sm quick-prompt-btn" data-mode="whatsapp" data-prompt="Explain my selected chapter in simple WhatsApp-style English with easy examples.">Simple Chapter Summary</button>
-              <button class="btn btn-secondary btn-sm quick-prompt-btn" data-mode="recommend" data-prompt="Analyze my syllabus, difficult chapters, revision gaps, and test scores. Tell me my weak topics and what I should study next.">What Should I Study Next?</button>
-              <button class="btn btn-secondary btn-sm quick-prompt-btn" data-mode="marking" data-prompt="Write a 4-mark board exam answer with RBSE marking scheme headings for an important question from this subject/chapter.">RBSE Marking Scheme Answer</button>
-            </div>
-          </div>
-        ` : state.assistantHistory.map((msg) => `
-          <div class="chat-msg ${msg.role}">
-            ${msg.role === 'assistant' ? renderMarkdownLite(msg.content) : esc(msg.content)}
-          </div>
-        `).join('')}
-      </div>
-
-      <form id="ast-form" class="row" style="align-items:stretch;">
-        <input id="ast-input" class="input" style="flex:1;" placeholder="Ask a doubt, request revision notes, or type a topic..." required />
-        <button id="ast-send-btn" type="submit" class="btn btn-primary">${icon('sparkles', 16)} Ask AI</button>
-      </form>
-    </div>
-  `;
-}
-
-function bindChatTutorHandlers(container, state) {
-  const chatBox = container.querySelector('#ast-chat-box');
-  if (chatBox) chatBox.scrollTop = chatBox.scrollHeight;
-
-  container.querySelector('#ast-subj-select').addEventListener('change', (e) => {
-    selectedSubjectId = e.target.value;
-    selectedChapterId = '';
-    renderAssistant(container, { navigate: () => {} });
-  });
-
-  container.querySelector('#ast-ch-select').addEventListener('change', (e) => {
-    selectedChapterId = e.target.value;
-  });
-
-  container.querySelectorAll('.ast-mode-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      selectedMode = btn.dataset.mode;
-      renderAssistant(container, { navigate: () => {} });
-    });
-  });
-
-  container.querySelector('#ast-clear-chat').addEventListener('click', () => {
-    store.update((draft) => {
-      draft.assistantHistory = [];
-    });
-    showToast('Chat cleared');
-  });
-
-  container.querySelectorAll('.quick-prompt-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      selectedMode = btn.dataset.mode;
-      sendChatMessage(btn.dataset.prompt);
-    });
-  });
-
-  container.querySelector('#ast-form').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const input = container.querySelector('#ast-input');
-    const text = input.value.trim();
-    if (!text) return;
-    input.value = '';
-    sendChatMessage(text);
-  });
-
-  async function sendChatMessage(text) {
-    const currentState = store.getState();
-    const subj = currentState.subjects.find((s) => s.id === selectedSubjectId);
-    const ch = currentState.chapters.find((c) => c.id === selectedChapterId) || null;
-    const a = computeAnalytics(currentState);
-
-    const contextSummary = [
-      `Overall Syllabus: ${a.overallCompletionPct}% (${a.completedChapters}/${a.totalChapters} chapters).`,
-      `Subject breakdown: ${a.subjectStats.map((s) => `${s.subject.name} ${s.completed}/${s.total}`).join(', ')}.`,
-      `Difficult chapters: ${a.difficultChaptersList.map((c) => c.chapterName).join(', ') || 'None'}.`,
-      `Chapters needing revision: ${a.chaptersNeedingRevision.slice(0, 6).map((r) => r.chapter.chapterName).join(', ') || 'None'}.`,
-      `Today's plan targets: ${a.todayPlanTargets.map((t) => `${t.subjectName}: ${t.title} (${t.completed ? 'Done' : 'Pending'})`).join('; ') || 'None'}.`,
-      `Average test score: ${a.avgTestScore !== null ? `${a.avgTestScore}%` : 'No tests yet'}.`,
-    ].join('\n');
-
-    store.update((draft) => {
-      draft.assistantHistory.push({
-        id: uid('msg'),
-        role: 'user',
-        mode: selectedMode,
-        subjectId: selectedSubjectId,
-        chapterId: selectedChapterId,
-        content: text,
-        createdAt: new Date().toISOString(),
-      });
-    });
-
-    const sendBtn = document.querySelector('#ast-send-btn');
-    if (sendBtn) {
-      sendBtn.disabled = true;
-      sendBtn.textContent = 'Thinking...';
-    }
-
-    try {
-      const reply = await askStudyAssistantAI(store.getState(), {
-        userMessage: text,
-        mode: selectedMode,
-        subjectName: subj?.name || '',
-        chapter: ch,
-        contextSummary,
-        chatHistory: currentState.assistantHistory,
-      });
-
-      store.update((draft) => {
-        draft.assistantHistory.push({
-          id: uid('msg'),
-          role: 'assistant',
-          mode: selectedMode,
-          subjectId: selectedSubjectId,
-          chapterId: selectedChapterId,
-          content: reply,
-          createdAt: new Date().toISOString(),
-        });
-      });
-    } catch (err) {
-      store.update((draft) => {
-        draft.assistantHistory.push({
-          id: uid('msg'),
-          role: 'assistant',
-          mode: selectedMode,
-          content: `**Setup Needed:** ${err.message}`,
-          createdAt: new Date().toISOString(),
-        });
-      });
-    }
-  }
 }

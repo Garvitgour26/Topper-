@@ -62,6 +62,21 @@ export const STREAM_SUBJECT_CATALOG = {
     { name: 'Mathematics', color: '#0f766e', dailyTargetHours: 1.5, hasPractical: false },
     { name: 'Informatics Practices', color: '#10b981', dailyTargetHours: 1.0, hasPractical: true },
   ],
+  'Foundation (Class 6-10)': [
+    { name: 'Mathematics', color: '#15803d', dailyTargetHours: 1.5, hasPractical: false },
+    { name: 'Science', color: '#0d9488', dailyTargetHours: 1.5, hasPractical: true },
+    { name: 'Social Science', color: '#047857', dailyTargetHours: 1.5, hasPractical: false },
+    { name: 'English', color: '#059669', dailyTargetHours: 1.0, hasPractical: false },
+    { name: 'Hindi', color: '#16a34a', dailyTargetHours: 1.0, hasPractical: false },
+    { name: 'Sanskrit', color: '#65a30d', dailyTargetHours: 1.0, hasPractical: false },
+    { name: 'Computer Applications', color: '#0f766e', dailyTargetHours: 1.0, hasPractical: true },
+  ],
+  Other: [
+    { name: 'English', color: '#059669', dailyTargetHours: 1.0, hasPractical: false },
+    { name: 'Hindi', color: '#16a34a', dailyTargetHours: 1.0, hasPractical: false },
+    { name: 'General Studies', color: '#15803d', dailyTargetHours: 1.5, hasPractical: false },
+    { name: 'Computer Science', color: '#0d9488', dailyTargetHours: 1.0, hasPractical: true },
+  ],
 };
 
 export function uid(prefix = 'id') {
@@ -142,6 +157,14 @@ export function createStudentWorkspace({
       items: [],
     },
     assistantHistory: [],
+    aiConversations: [], // { id, title, mode, subjectId, chapterId, createdAt, updatedAt, messages: [] }
+    activeConversationId: null,
+    savedAIResponses: [], // { id, title, mode, subjectName, prompt, content, createdAt }
+    aiUsage: {
+      date: todayISO(),
+      count: 0,
+      dailyLimit: 40,
+    },
     savedPrompts: [],
     savedAIResults: [],
     notebooks: {
@@ -149,10 +172,19 @@ export function createStudentWorkspace({
       outputs: [], // { id, actionType, title, content, flashcards, audioScript, createdAt }
     },
     masterLessons: [], // { id, subjectId, chapterId, topic, data, createdAt }
+    knownDevices: [], // { deviceId, deviceLabel, fcmToken, active, firstSeenAt, lastLoginAt, lastLogoutAt }
+    loginEvents: [], // { id, title, body, isNewDevice, deviceLabel, loginTime, read }
     dismissedNotificationIds: [],
     settings: {
       defaultDailyHours: 6,
       browserNotifications: false,
+      notifications: {
+        enabled: true,
+        loginAlerts: true,
+        studyReminders: true,
+        dailyTargets: true,
+        revisionReminders: true,
+      },
     },
   };
 }
@@ -184,6 +216,32 @@ function normalizeStudent(raw, fallbackId) {
     tests: Array.isArray(raw.tests) ? raw.tests : [],
     updates: { ...base.updates, ...(raw.updates || {}) },
     assistantHistory: Array.isArray(raw.assistantHistory) ? raw.assistantHistory : [],
+    aiConversations: (() => {
+      if (Array.isArray(raw.aiConversations) && raw.aiConversations.length > 0) {
+        return raw.aiConversations;
+      }
+      if (Array.isArray(raw.assistantHistory) && raw.assistantHistory.length > 0) {
+        const firstUser = raw.assistantHistory.find((m) => m.role === 'user')?.content || 'Previous Study Chat';
+        return [{
+          id: uid('conv'),
+          title: firstUser.slice(0, 48),
+          mode: 'smart_search',
+          subjectId: '',
+          chapterId: '',
+          createdAt: raw.assistantHistory[0]?.createdAt || new Date().toISOString(),
+          updatedAt: raw.assistantHistory[raw.assistantHistory.length - 1]?.createdAt || new Date().toISOString(),
+          messages: raw.assistantHistory,
+        }];
+      }
+      return [];
+    })(),
+    activeConversationId: raw.activeConversationId || null,
+    savedAIResponses: Array.isArray(raw.savedAIResponses) ? raw.savedAIResponses : [],
+    aiUsage: {
+      date: raw.aiUsage?.date === todayISO() ? raw.aiUsage.date : todayISO(),
+      count: raw.aiUsage?.date === todayISO() ? Number(raw.aiUsage.count || 0) : 0,
+      dailyLimit: Number(raw.aiUsage?.dailyLimit || 40),
+    },
     savedPrompts: Array.isArray(raw.savedPrompts) ? raw.savedPrompts : [],
     savedAIResults: Array.isArray(raw.savedAIResults) ? raw.savedAIResults : [],
     notebooks: {
@@ -191,8 +249,17 @@ function normalizeStudent(raw, fallbackId) {
       outputs: Array.isArray(raw.notebooks?.outputs) ? raw.notebooks.outputs : [],
     },
     masterLessons: Array.isArray(raw.masterLessons) ? raw.masterLessons : [],
+    knownDevices: Array.isArray(raw.knownDevices) ? raw.knownDevices : [],
+    loginEvents: Array.isArray(raw.loginEvents) ? raw.loginEvents : [],
     dismissedNotificationIds: Array.isArray(raw.dismissedNotificationIds) ? raw.dismissedNotificationIds : [],
-    settings: { ...base.settings, ...(raw.settings || {}) },
+    settings: {
+      ...base.settings,
+      ...(raw.settings || {}),
+      notifications: {
+        ...base.settings.notifications,
+        ...(raw.settings?.notifications || {}),
+      },
+    },
   };
 }
 
@@ -443,9 +510,22 @@ class Store {
     return stu;
   }
 
-  logout() {
+  logout(currentDeviceId = '') {
+    const active = this.getState();
+    const now = new Date().toISOString();
     this.updateRoot(
       (root) => {
+        if (active && root.students[active.id]) {
+          const stu = root.students[active.id];
+          if (currentDeviceId && Array.isArray(stu.knownDevices)) {
+            const dev = stu.knownDevices.find((d) => d.deviceId === currentDeviceId);
+            if (dev) {
+              dev.active = false;
+              dev.fcmToken = '';
+              dev.lastLogoutAt = now;
+            }
+          }
+        }
         root.activeStudentId = null;
       },
       { syncCloud: false }
